@@ -7,6 +7,7 @@ train/test/error-sweep loops in code/python/TrainTest.py.
 Examples (see --help for all options, README.md for the model zoo):
   python3 run_master.py --model=vgg3 --type=binary --epochs=50 --test-errors=10
   python3 run_master.py --model=vgg7 --type=quantized --bits=4 --dataset=SVHN
+  python3 run_master.py --model=resnet18 --type=binary --test-errors=5
   python3 run_master.py --model=deit_tiny --train-model=0 --test-errors=1
   python3 run_master.py --model=qwen3_0.6b --train-model=0
 """
@@ -77,7 +78,7 @@ def build_parser():
                    help="architecture (required). Choices: %(choices)s")
     g.add_argument("--type", dest="type", type=str.lower, default=None, choices=KINDS,
                    help="'binary' (BNN, {-1,+1}) or 'quantized' (QNN, uniform n-bit). "
-                        "Default: the only type the model has; required if it has both (vgg3, vgg7)")
+                        "Default: the only type the model has; required if it has both (vgg3, vgg7, resnet18)")
     g.add_argument("--bits", type=int, default=None,
                    help="bit width of a quantized model ({}). Default: model-specific "
                         "(vgg3: 4, vgg7: 8, resnet18/mobilenetv2*: 4, deit_tiny/qwen3_0.6b: 8). Not allowed with --type=binary "
@@ -125,7 +126,7 @@ def build_parser():
                    help="StepLR decay factor (default: model-specific)")
     g.add_argument("--optimizer", type=str.lower, default=None, choices=OPTIMIZERS,
                    help="'adam', 'clippy' (Adam, as in Utils.Clippy) or 'adamw' (default: model-specific: "
-                        "clippy for vgg3/vgg7_wide/fc, adamw for deit_tiny, adam otherwise)")
+                        "clippy for vgg3/vgg7_wide/fc and the BNN resnet18, adamw for deit_tiny, adam otherwise)")
     g.add_argument("--scheduler", type=str.lower, default=None, choices=SCHEDULERS,
                    help="'step' (StepLR with --step-size/--gamma) or 'cosine' (cosine decay over all epochs) "
                         "(default: model-specific: cosine for deit_tiny, step otherwise)")

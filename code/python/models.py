@@ -366,6 +366,70 @@ class QNN_ResNet18(UniformQuantizedNet):
         return self.scale(x)
 
 
+class _BNNBasicBlock(nn.Module):
+    """Binarized basic block of BNN_ResNet18 (as BasicBlock in SPICE-Torch Models.py)."""
+
+    def __init__(self, net, in_planes, planes, stride=1):
+        super(_BNNBasicBlock, self).__init__()
+        self.htanh = nn.Hardtanh()
+        self.qact = net.qact()
+        self.conv1 = net.qconv(in_planes, planes, kernel_size=3, stride=stride, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(planes)
+        self.conv2 = net.qconv(planes, planes, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(planes)
+        self.shortcut = nn.Sequential()
+        if stride != 1 or in_planes != planes:
+            self.shortcut = nn.Sequential(net.qconv(in_planes, planes, kernel_size=1, stride=stride, bias=False),
+                                          nn.BatchNorm2d(planes))
+
+    def forward(self, x):
+        out = self.qact(self.htanh(self.bn1(self.conv1(x))))
+        out = self.bn2(self.conv2(out))
+        out = out + self.shortcut(x)
+        return self.qact(self.htanh(out))
+
+
+class BNN_ResNet18(BinarizedNet):
+    """Binarized ResNet-18 for ImageNette 64x64, ported from SPICE-Torch (github.com/myay/SPICE-Torch,
+    code/python/Models.py: ResNet(BasicBlock, [2, 2, 2, 2])).
+
+    3x3 stem without max-pool, four stages of two basic blocks (64/128/256/512 channels, strides 1/2/2/2, 1x1
+    strided projection shortcuts), all convolutions and the classifier without bias, {-1,+1} weights and
+    activations (Hardtanh + sign) after every BatchNorm; a 2x2 max-pool before stage 4 and a global max-pool at the
+    end (the 4x4 max-pool of the original at 64x64 input). Differences to SPICE-Torch: the bit-error model is
+    attached to all binarized layers (the original passed error_model=None), the global pool is adaptive (other
+    input sizes work), and the logits are scaled by a learnable Scale (as in all BNNs of this framework).
+    """
+
+    def __init__(self, num_classes=10, in_channels=3, input_size=64, num_blocks=(2, 2, 2, 2), scale_init=1e-3,
+                 quantize_train=True, quantize_eval=True, name="BNN_ResNet18"):
+        super(BNN_ResNet18, self).__init__(quantize_train, quantize_eval, name)
+        self.htanh = nn.Hardtanh()
+        self.qact0 = self.qact()
+        self.conv1 = self.qconv(in_channels, 64, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(64)
+        in_planes = 64
+        for i, (planes, stride, n) in enumerate(zip(RESNET18_CHANNELS, (1, 2, 2, 2), num_blocks), 1):
+            blocks = []
+            for st in [stride] + [1] * (n - 1):
+                blocks.append(_BNNBasicBlock(self, in_planes, planes, st))
+                in_planes = planes
+            setattr(self, "layer%d" % i, nn.Sequential(*blocks))
+        self.linear = self.qlinear(in_planes, num_classes, bias=False)
+        self.scale = Scale(init_value=scale_init)
+
+    def forward(self, x):
+        out = self.qact0(self.htanh(self.bn1(self.conv1(x))))
+        out = self.layer1(out)
+        out = self.layer2(out)
+        out = self.layer3(out)
+        out = F.max_pool2d(out, 2)
+        out = self.layer4(out)
+        out = F.adaptive_max_pool2d(out, 1)
+        out = torch.flatten(out, 1)
+        return self.scale(self.linear(out))
+
+
 # --------------------------------------------------------------------------
 # Reduced MobileNetV2 (CIFAR10)
 # --------------------------------------------------------------------------
@@ -628,6 +692,10 @@ MODEL_REGISTRY = {
                           error_rates=error_grid(100, 31)),
     },
     "resnet18": {
+        # BNN: SPICE-Torch settings (gen_models.sh: ResNet on IMAGENETTE, Clippy, bs 128, 300 epochs, lr 1e-3,
+        # StepLR 50 / 0.5)
+        BINARY: ModelSpec(BNN_ResNet18, "IMAGENETTE", optimizer="clippy", hparams=_hp(128, 300, 0.001, 50, 0.5),
+                          error_rates=error_grid(1000, 41)),
         QUANTIZED: ModelSpec(QNN_ResNet18, "IMAGENETTE", default_bits=4, hparams=_hp(64, 50, 0.001, 10, 0.5),
                              error_rates=error_grid(2000, 41)),
     },

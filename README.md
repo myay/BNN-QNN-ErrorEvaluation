@@ -62,13 +62,18 @@ python3 run_master.py --model=vgg3 --type=binary --epochs=1 --dry-run --error-ra
 | `vgg3` | binary, quantized (2-8 bit) | FashionMNIST | 1x28x28 | from scratch | 6.5 M | 2 conv + 2 linear |
 | `vgg7` | binary, quantized (2-8 bit) | SVHN | 3x32x32 | from scratch | 3.2 M | 6 conv + 2 linear |
 | `vgg7_wide` | binary | CIFAR-10 | 3x32x32 | from scratch | 13.0 M | 6 conv + 2 linear |
+| `resnet18` | binary | Imagenette | 3x64x64 | from scratch | 11.2 M | 20 conv + 1 linear |
 | `resnet18` | quantized (2-8 bit) | Imagenette | 3x64x64 | from scratch | 11.2 M | 20 conv + 1 linear |
 | `mobilenetv2` | quantized (2-8 bit) | CIFAR-10 | 3x32x32 | from scratch | 0.12 M | 10 conv + 1 linear |
 | `mobilenetv2_2x` | quantized (2-8 bit) | CIFAR-10 | 3x32x32 | from scratch | 0.2 M | 10 conv + 1 linear |
 | `deit_tiny` | quantized (2-8 bit, default 8) | ImageNet-1k | 3x224x224 | fine-tuned from timm | 5.7 M | patch embedding + 48 linear + head |
 | `qwen3_0.6b` | quantized (2-8 bit, default 8, per row) | WikiText-2 | 2048 tokens | pretrained, evaluation only | 596 M | 196 linear + tied embedding |
 
-* For `vgg3` and `vgg7` the `--type` must be given.
+* The BNN `resnet18` is the binarized ResNet-18 of
+  [SPICE-Torch](https://github.com/myay/SPICE-Torch/blob/main/code/python/Models.py) (basic blocks without bias,
+  max-pool before stage 4 and at the end), with the bit-error model attached to all binarized layers and a learnable
+  output scale as in the other BNNs. The QNN `resnet18` is a different, CIFAR-style ResNet-18 (ReLU, average pool).
+  For `resnet18`, `vgg3` and `vgg7` the `--type` must be given.
 * `deit_tiny` computes exactly as timm's `deit_tiny_patch16_224` (72.2 % top-1 in float32) but its patch embedding,
   attention and MLP linears and the head are stored as 8-bit codes with bit errors; codes are mapped back to values
   through each tensor's min/max (no BatchNorm absorbs the scale here). LayerNorms, class token and position
@@ -87,37 +92,41 @@ robustness table for good ranges).
 ### BNNs (all binarized models, default schedules)
 ```
 # FC (3 layers) on FashionMNIST
-python3 run_master.py --model=fc --type=binary --test-errors=5 --error-rates=0,0.01,0.03,0.05,0.1,0.15,0.2,0.3
+python3 run_master.py --model=fc --type=binary --test-errors=5 --error-rates=0,0.003,0.01,0.03,0.05,0.1,0.15,0.2,0.3
 
 # VGG3 on FashionMNIST
-python3 run_master.py --model=vgg3 --type=binary --test-errors=5 --error-rates=0,0.01,0.03,0.05,0.1,0.15,0.2,0.3
+python3 run_master.py --model=vgg3 --type=binary --test-errors=5 --error-rates=0,0.002,0.005,0.01,0.02,0.03,0.05,0.1,0.15,0.2
 
 # VGG7 on SVHN
-python3 run_master.py --model=vgg7 --type=binary --test-errors=5 --error-rates=0,0.005,0.01,0.02,0.03,0.05,0.1
+python3 run_master.py --model=vgg7 --type=binary --test-errors=5 --error-rates=0,0.001,0.003,0.01,0.02,0.03,0.05,0.1,0.15
 
 # wide VGG7 on CIFAR-10
-python3 run_master.py --model=vgg7_wide --type=binary --test-errors=5 --error-rates=0,0.003,0.01,0.02,0.03,0.05,0.1
+python3 run_master.py --model=vgg7_wide --type=binary --test-errors=5 --error-rates=0,0.003,0.01,0.02,0.03,0.05,0.1,0.15
+
+# ResNet-18 on Imagenette 64x64 (SPICE-Torch schedule: 300 epochs; use --num-workers for JPEG decoding)
+python3 run_master.py --model=resnet18 --type=binary --num-workers=8 --save-model --test-errors=5 \
+    --error-rates=0,0.001,0.003,0.01,0.02,0.03,0.05,0.07,0.1,0.15
 ```
 
 ### QNNs with 8-bit weights (one command per model)
 ```
 # VGG3 on FashionMNIST
 python3 run_master.py --model=vgg3 --type=quantized --bits=8 --test-errors=5 \
-    --error-rates=0,0.0003,0.001,0.002,0.003,0.005,0.01,0.02
+    --error-rates=0,0.0001,0.0003,0.001,0.003,0.005,0.01,0.02,0.05
 
 # VGG7 on SVHN
 python3 run_master.py --model=vgg7 --type=quantized --bits=8 --test-errors=5 \
-    --error-rates=0,0.0001,0.0003,0.001,0.002,0.003,0.005,0.01
+    --error-rates=0,0.00003,0.0001,0.0003,0.001,0.002,0.003,0.005,0.01,0.02
 
 # ResNet-18 on Imagenette 64x64
 python3 run_master.py --model=resnet18 --type=quantized --bits=8 --num-workers=8 --test-errors=5 \
-    --error-rates=0,0.0001,0.0003,0.001,0.002,0.003,0.005,0.01
+    --error-rates=0,0.00001,0.00003,0.0001,0.0003,0.001,0.003,0.01,0.02
 
 # MobileNetV2 (reduced) on CIFAR-10, and its variant with a 4x wider head
 python3 run_master.py --model=mobilenetv2 --bits=8 --test-errors=5 \
-    --error-rates=0,0.00001,0.00003,0.0001,0.0003,0.001,0.003
+    --error-rates=0,0.000003,0.00001,0.00003,0.0001,0.0003,0.001,0.003,0.01
 python3 run_master.py --model=mobilenetv2_2x --bits=8 --test-errors=5 \
-    --error-rates=0,0.00001,0.00003,0.0001,0.0003,0.001,0.003
+    --error-rates=0,0.000003,0.00001,0.00003,0.0001,0.0003,0.001,0.003,0.01
 
 # DeiT-Tiny on ImageNet-1k: fine-tune the pretrained weights with 8-bit weights in the loop (5 epochs on 300k
 # random training images, ~35 min on an A100), then sweep on 10k random validation images
@@ -127,9 +136,9 @@ python3 run_master.py --model=deit_tiny --save-model --test-errors=3 \
 python3 run_master.py --model=deit_tiny --train-model=0 --test-errors=3 \
     --error-rates=0,0.000003,0.00001,0.00003,0.0001,0.0003,0.001
 
-# Qwen3-0.6B-Base on WikiText-2 (perplexity, 32 windows of 2048 tokens; evaluation only, ~15 min)
+# Qwen3-0.6B-Base on WikiText-2 (perplexity, 32 windows of 2048 tokens; evaluation only, ~10 min on an A100)
 python3 run_master.py --model=qwen3_0.6b --train-model=0 --test-errors=2 \
-    --error-rates=0,0.00001,0.00003,0.0001,0.0003,0.001,0.003,0.01
+    --error-rates=0,0.000003,0.00001,0.00003,0.0001,0.0003,0.001,0.003,0.01
 ```
 Other bit widths: `--bits=2..8` (e.g. `--bits=4` for the 4-bit CNNs of the MCEL paper).
 
@@ -159,6 +168,7 @@ pretrained weights.
 | `vgg7` | binary | SVHN | 1 | Adam | 256 | 100 | 1e-3 | step 10, x0.5 | 0 | - | full |
 | `vgg7` | quantized | SVHN | 8 | Adam | 256 | 50 | 1e-3 | step 5, x0.25 | 0 | - | full |
 | `vgg7_wide` | binary | CIFAR-10 | 1 | Clippy | 256 | 5 | 1e-3 | step 2, x0.5 | 0 | - | full |
+| `resnet18` | binary | Imagenette 64 | 1 | Clippy | 128 | 300 | 1e-3 | step 50, x0.5 | 0 | - | full |
 | `resnet18` | quantized | Imagenette 64 | 4 | Adam | 64 | 50 | 1e-3 | step 10, x0.5 | 0 | - | full |
 | `mobilenetv2` | quantized | CIFAR-10 | 4 | Adam | 128 | 100 | 1e-3 | step 10, x0.5 | 0 | - | full |
 | `mobilenetv2_2x` | quantized | CIFAR-10 | 4 | Adam | 128 | 100 | 1e-3 | step 10, x0.5 | 0 | - | full |
@@ -186,7 +196,24 @@ percentage points from the clean accuracy (Qwen3: perplexity increase of at most
 between the evaluated rates. Error rates are per stored bit: per binarized weight for BNNs, per bit of each n-bit
 code for QNNs. A sweep is informative from about `p_tol(0.5)` / 3 up to the rate where the network collapses.
 
-The measured table (clean accuracy and tolerated bit error rate per model) follows in the next commit.
+| model | type | dataset | clean | p_tol(0.5) | p_tol(1) | p_tol(2) | p_tol(5) | useful sweep range |
+|---|---|---|---|---|---|---|---|---|
+| `fc` | binary | FashionMNIST | 88.41 % | 1.1e-2 | 3.9e-2 | 6.7e-2 | 1.1e-1 | 3e-3 .. 0.3 |
+| `vgg3` | binary | FashionMNIST | 90.18 % | 5.7e-3 | 1.2e-2 | 2.2e-2 | 5.5e-2 | 2e-3 .. 0.2 |
+| `vgg7` | binary | SVHN | 90.19 % | 4.1e-3 | 8.5e-3 | 1.8e-2 | 3.1e-2 | 1e-3 .. 0.15 |
+| `vgg7_wide` | binary | CIFAR-10 | 73.66 % | 9.8e-3 | 1.5e-2 | 2.2e-2 | 3.5e-2 | 3e-3 .. 0.15 |
+| `resnet18` | binary | Imagenette 64 | 68.90 % | 2.9e-3 | 1.1e-2 | 1.6e-2 | 3.0e-2 | 1e-3 .. 0.15 |
+| `vgg3` | 8 bit | FashionMNIST | 91.02 % | 3.1e-4 | 4.4e-4 | 8.3e-4 | 4.2e-3 | 1e-4 .. 0.05 |
+| `vgg7` | 8 bit | SVHN | 93.95 % | 1.9e-4 | 3.5e-4 | 6.5e-4 | 1.5e-3 | 3e-5 .. 0.02 |
+| `resnet18` | 8 bit | Imagenette 64 | 78.86 % | 4.7e-5 | 8.9e-5 | 1.5e-4 | 3.6e-4 | 1e-5 .. 0.02 |
+| `mobilenetv2` | 8 bit | CIFAR-10 | 83.39 % | < 1e-5 | 1.3e-5 | 2.8e-5 | 1.7e-4 | 3e-6 .. 0.01 |
+| `mobilenetv2_2x` | 8 bit | CIFAR-10 | 83.29 % | < 1e-5 | 2.0e-5 | 4.6e-5 | 1.6e-4 | 3e-6 .. 0.01 |
+| `deit_tiny` | 8 bit | ImageNet-1k (10k val.) | 72.54 % | 1.9e-5 | 3.3e-5 | 5.6e-5 | 1.3e-4 | 3e-6 .. 1e-3 |
+| `qwen3_0.6b` | 8 bit (per row) | WikiText-2 | ppl 12.80 | < 1e-5 | 1.2e-5 | 2.3e-5 | 5.0e-5 | 3e-6 .. 3e-3 |
+
+"< 1e-5": the budget is already exceeded at the smallest evaluated rate (1e-5). "Useful sweep range": from about
+`p_tol(0.5)` / 3 to the rate where the accuracy is close to chance (perplexity > 100x clean). The table is printed
+from the `results.jsonl` files by `python3 scripts/tolerance_table.py <output dir> --deltas 0.5,1,2,5`.
 
 The numbers are for one seed and the default schedules; seeds, longer training, error-aware training
 (`--train-error-rate`) or the margin loss (`--criterion=celm --margin-param>0`) move them by up to an order of
