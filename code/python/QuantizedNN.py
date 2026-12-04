@@ -85,10 +85,9 @@ class QuantizedLinear(nn.Linear):
             check_q = check_quantization(self.quantize_train,
              self.quantize_eval, self.training)
             if (check_q == True):
-                quantize_weight = quantize(self.weight, self.quantization)
+                quantized_weight = quantize(self.weight, self.quantization)
             else:
                 quantized_weight = self.weight
-            # quantized_weight = quantize(self.weight, self.quantization)
             if self.error_model is not None:
                 quantized_weight = apply_error_model(quantized_weight, self.error_model)
             output = F.linear(input, quantized_weight)

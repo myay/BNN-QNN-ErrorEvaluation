@@ -4,10 +4,11 @@ Replaces the former per-model run_*.py scripts and run.py.
 Models live in code/python/models.py, datasets in code/python/Datasets.py, the
 train/test/error-sweep loops in code/python/TrainTest.py.
 
-Examples (see --help for all options):
+Examples (see --help for all options, README.md for the model zoo):
   python3 run_master.py --model=vgg3 --type=binary --epochs=50 --test-errors=10
   python3 run_master.py --model=vgg7 --type=quantized --bits=4 --dataset=SVHN
-  python3 run_master.py --model=resnet18 --type=quantized --bits=2 --margin-param=96
+  python3 run_master.py --model=deit_tiny --train-model=0 --test-errors=1
+  python3 run_master.py --model=qwen3_0.6b --train-model=0
 """
 from __future__ import print_function
 
@@ -21,7 +22,7 @@ from datetime import datetime
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.optim.lr_scheduler import StepLR
+from torch.optim.lr_scheduler import StepLR, CosineAnnealingLR
 
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "code", "python"))
 
@@ -30,13 +31,15 @@ from QuantMethods import VALID_BITS  # noqa: E402
 import models  # noqa: E402
 from models import (get_model, get_spec, resolve_bits, default_save_name,  # noqa: E402
                     MODEL_REGISTRY, MODEL_NAMES, KINDS)
-from Datasets import DATASET_NAMES, canonical_dataset, dataset_geometry, get_datasets, get_loaders  # noqa: E402
+from Datasets import (DATASET_NAMES, canonical_dataset, dataset_geometry, get_datasets, get_loaders,  # noqa: E402
+                      random_subset)
 import TrainTest  # noqa: E402
 
 torch.set_printoptions(sci_mode=False)
 
 CRITERIA = ("celm", "cel", "mhl")
-OPTIMIZERS = ("adam", "clippy")
+OPTIMIZERS = ("adam", "clippy", "adamw")
+SCHEDULERS = ("step", "cosine")
 HP_KEYS = ("batch_size", "epochs", "lr", "step_size", "gamma")
 
 
@@ -49,11 +52,15 @@ def _model_defaults_epilog():
         s = get_spec(name, kind)
         hp = s.hparams
         rates = s.error_rates
-        grid = "{} rates, {:g}..{:g} (step {:g})".format(len(rates), rates[0], rates[-1], rates[1] - rates[0])
+        steps = set(round(b - a, 12) for a, b in zip(rates, rates[1:]))
+        grid = "{} rates, {:g}..{:g}".format(len(rates), rates[0], rates[-1]) + (
+            " (step {:g})".format(rates[1] - rates[0]) if len(steps) == 1 else " (log-spaced)")
         lines.append("  {:<15} {:<10} {:<11} {:<5} {:<7} {:>5} {:>6} {:>8g} {:>5} {:>6g}  {}".format(
             name, kind, s.default_dataset, str(s.default_bits or "-"), s.optimizer, hp["batch_size"],
             hp["epochs"], hp["lr"], hp["step_size"], hp["gamma"], grid))
     lines.append("")
+    lines.append("deit_tiny: AdamW, cosine schedule, weight decay 0.05, gradient clipping 1.0, 300k random training "
+                 "images, 10k random test images, pretrained timm weights; qwen3_0.6b: evaluation only (perplexity).")
     lines.append("valid bit widths for --type=quantized: " + ", ".join(str(b) for b in VALID_BITS))
     lines.append("--type=binary together with --bits is rejected with an error.")
     return "\n".join(lines)
@@ -73,11 +80,16 @@ def build_parser():
                         "Default: the only type the model has; required if it has both (vgg3, vgg7)")
     g.add_argument("--bits", type=int, default=None,
                    help="bit width of a quantized model ({}). Default: model-specific "
-                        "(vgg3: 4, vgg7: 8, resnet18/mobilenetv2*: 4). Not allowed with --type=binary "
+                        "(vgg3: 4, vgg7: 8, resnet18/mobilenetv2*: 4, deit_tiny/qwen3_0.6b: 8). Not allowed with --type=binary "
                         "(error)".format(", ".join(str(b) for b in VALID_BITS)))
     g.add_argument("--load-model-path", type=str, default=None,
                    help="state_dict to load right after building the model (before training/testing). "
                         "Checkpoints saved by the former run scripts load as well (default: None)")
+    g.add_argument("--pretrained", type=int, default=None, choices=(0, 1),
+                   help="load pretrained weights for models that have them (deit_tiny: timm ImageNet-1k) "
+                        "(default: 1 for deit_tiny; ignored by other models)")
+    g.add_argument("--hf-model", type=str, default="Qwen/Qwen3-0.6B-Base",
+                   help="Hugging Face causal LM for --model=qwen3_0.6b (default: Qwen/Qwen3-0.6B-Base)")
     g.add_argument("--train-model", type=int, default=1, choices=(0, 1),
                    help="1: train for --epochs epochs, 0: skip training (e.g. evaluate a loaded model) (default: 1)")
 
@@ -92,7 +104,16 @@ def build_parser():
                    help="training batch size (default: model-specific)")
     g.add_argument("--test-batch-size", type=int, default=1000, metavar="N",
                    help="test batch size (default: 1000)")
-    g.add_argument("--num-workers", type=int, default=1, help="DataLoader workers (default: 1)")
+    g.add_argument("--num-workers", type=int, default=None,
+                   help="DataLoader workers (default: 1; 16 for deit_tiny)")
+    g.add_argument("--train-samples", type=int, default=None, metavar="N",
+                   help="train on a fixed random subset of N training samples (default: all; deit_tiny: 300000)")
+    g.add_argument("--test-samples", type=int, default=None, metavar="N",
+                   help="test on a fixed random subset of N test samples (default: all; deit_tiny: 10000)")
+    g.add_argument("--seq-len", type=int, default=2048,
+                   help="language models: tokens per evaluation window (default: 2048)")
+    g.add_argument("--lm-windows", type=int, default=32,
+                   help="language models: number of WikiText-2 test windows (default: 32 = 65,536 tokens)")
 
     g = p.add_argument_group("training")
     g.add_argument("--epochs", type=int, default=None, metavar="N",
@@ -103,8 +124,16 @@ def build_parser():
     g.add_argument("--gamma", type=float, default=None, metavar="M",
                    help="StepLR decay factor (default: model-specific)")
     g.add_argument("--optimizer", type=str.lower, default=None, choices=OPTIMIZERS,
-                   help="'adam' or 'clippy' (Adam, as in Utils.Clippy) (default: model-specific: "
-                        "clippy for vgg3/vgg7_wide/fc, adam otherwise)")
+                   help="'adam', 'clippy' (Adam, as in Utils.Clippy) or 'adamw' (default: model-specific: "
+                        "clippy for vgg3/vgg7_wide/fc, adamw for deit_tiny, adam otherwise)")
+    g.add_argument("--scheduler", type=str.lower, default=None, choices=SCHEDULERS,
+                   help="'step' (StepLR with --step-size/--gamma) or 'cosine' (cosine decay over all epochs) "
+                        "(default: model-specific: cosine for deit_tiny, step otherwise)")
+    g.add_argument("--weight-decay", type=float, default=None,
+                   help="weight decay (default: model-specific: 0.05 for deit_tiny, 0 otherwise)")
+    g.add_argument("--clip-grad", type=float, default=None,
+                   help="clip the gradient norm to this value (default: model-specific: 1.0 for deit_tiny, "
+                        "no clipping otherwise)")
     g.add_argument("--criterion", type=str.lower, default="celm", choices=CRITERIA,
                    help="loss: 'celm' = margin softmax cross-entropy (Utils.margin_softmax_ce), "
                         "'cel' = plain cross-entropy, 'mhl' = binary hinge loss with "
@@ -180,6 +209,18 @@ def resolve_args(parser, args):
             setattr(args, k, spec.hparams[k])
     if args.optimizer is None:
         args.optimizer = spec.optimizer
+    if args.scheduler is None:
+        args.scheduler = spec.scheduler
+    if args.weight_decay is None:
+        args.weight_decay = spec.weight_decay
+    if args.clip_grad is None:
+        args.clip_grad = spec.clip_grad
+    if args.train_samples is None:
+        args.train_samples = spec.train_samples
+    if args.test_samples is None:
+        args.test_samples = spec.test_samples
+    if args.num_workers is None:
+        args.num_workers = spec.num_workers or 1
 
     if args.error_rates is None:
         args.error_rates = list(spec.error_rates)
@@ -241,6 +282,12 @@ def main(argv=None):
                      "({}).".format("--no-cuda given" if args.no_cuda else "no CUDA device available"))
     if args.gpu_num >= torch.cuda.device_count():
         parser.error("--gpu-num={} but only {} GPU(s) available".format(args.gpu_num, torch.cuda.device_count()))
+    spec = get_spec(args.model, args.type)
+    if spec.task == "lm":                     # language models: evaluation of the pretrained model (llm.py)
+        import llm
+        os.makedirs(args.output_dir, exist_ok=True)
+        torch.manual_seed(args.seed)
+        return llm.run(args)
 
     # fail now, not after hours of training, if the outputs cannot be written
     out_dirs = [args.output_dir]
@@ -263,19 +310,25 @@ def main(argv=None):
 
     # data
     train_set, test_set = get_datasets(args.dataset, args.data_dir, args.image_size)
+    train_set = random_subset(train_set, args.train_samples, seed=0)
+    test_set = random_subset(test_set, args.test_samples, seed=1)
     train_loader, test_loader = get_loaders(train_set, test_set, args.batch_size, args.test_batch_size,
                                             num_workers=args.num_workers)
     in_channels, input_size, num_classes = dataset_geometry(args.dataset, args.image_size)
 
     # model (same RNG consumption order as the former run scripts, so --seed gives the same init)
+    extra = {}
+    if "pretrained" in spec.model_kwargs and args.pretrained is not None:
+        extra["pretrained"] = bool(args.pretrained)
     model = get_model(args.model, args.type, args.bits, num_classes=num_classes,
-                      in_channels=in_channels, input_size=input_size).to(device)
+                      in_channels=in_channels, input_size=input_size, **extra).to(device)
     criterion = make_criterion(args.criterion, None if args.criterion == "cel" else args.margin_param)
 
     print("Config: model={} type={} bits={} dataset={} optimizer={} batch_size={} epochs={} lr={} "
-          "step_size={} gamma={} seed={}".format(args.model, args.type, args.bits, args.dataset, args.optimizer,
-                                                  args.batch_size, args.epochs, args.lr, args.step_size,
-                                                  args.gamma, args.seed))
+          "scheduler={} step_size={} gamma={} weight_decay={} clip_grad={} train_samples={} test_samples={} "
+          "seed={}".format(args.model, args.type, args.bits, args.dataset, args.optimizer, args.batch_size,
+                           args.epochs, args.lr, args.scheduler, args.step_size, args.gamma, args.weight_decay,
+                           args.clip_grad, len(train_set), len(test_set), args.seed))
     print("Model name", model.name)
     print("Error model", model.method)
     print("Criterion", criterion.name)
@@ -288,10 +341,15 @@ def main(argv=None):
         model.load_state_dict(torch.load(args.load_model_path, map_location=device))
 
     if args.optimizer == "clippy":
-        optimizer = Clippy(model.parameters(), lr=args.lr)
+        optimizer = Clippy(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    elif args.optimizer == "adamw":
+        optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     else:
-        optimizer = optim.Adam(model.parameters(), lr=args.lr)
-    scheduler = StepLR(optimizer, step_size=args.step_size, gamma=args.gamma)
+        optimizer = optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    if args.scheduler == "cosine":
+        scheduler = CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
+    else:
+        scheduler = StepLR(optimizer, step_size=args.step_size, gamma=args.gamma)
 
     margins_storage = []
     epoch_accuracies = []
@@ -306,7 +364,7 @@ def main(argv=None):
             TrainTest.train_epoch(model, criterion, device, train_loader, optimizer, epoch,
                                   log_interval=args.log_interval, verbosity=args.verbosity,
                                   dry_run=args.dry_run, max_batches=args.max_train_batches,
-                                  margins_storage=margins_storage)
+                                  margins_storage=margins_storage, clip_grad=args.clip_grad)
             if args.verbosity == "all":
                 print('Epoch training time elapsed: {}ms'.format(int(round(time.time() * 1000)) - since))
             since = int(round(time.time() * 1000))
@@ -334,6 +392,8 @@ def main(argv=None):
         "model": model.name, "arch": args.model, "type": args.type, "bits": args.bits, "dataset": args.dataset,
         "batchsize": args.batch_size, "epochs": args.epochs if args.train_model else 0, "learning_rate": args.lr,
         "gamma": args.gamma, "stepsize": args.step_size, "optimizer": args.optimizer, "seed": args.seed,
+        "scheduler": args.scheduler, "weight_decay": args.weight_decay, "clip_grad": args.clip_grad,
+        "train_samples": len(train_set), "test_samples": len(test_set),
         "traincrit": criterion.name, "margin_param": criterion.param, "train_error_rate": args.train_error_rate,
         "epoch_test_accuracy": epoch_accuracies, "test_error": sweep,
     }

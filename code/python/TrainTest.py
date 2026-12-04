@@ -19,7 +19,7 @@ QUANTIZED_LAYERS = (QuantizedActivation, QuantizedLinear, QuantizedConv2d)
 
 
 def train_epoch(model, criterion, device, train_loader, optimizer, epoch, log_interval=10,
-                verbosity="all", dry_run=False, max_batches=None, margins_storage=None):
+                verbosity="all", dry_run=False, max_batches=None, margins_storage=None, clip_grad=None):
     """One training epoch (== train_m). Appends the epoch's mean top1-top2 logit margin to margins_storage.
 
     Returns the loss of the last processed batch.
@@ -40,6 +40,8 @@ def train_epoch(model, criterion, device, train_loader, optimizer, epoch, log_in
         loss = criterion.applyCriterion(output, target)
         loss = loss.mean()
         loss.backward()
+        if clip_grad is not None:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
         optimizer.step()
         if batch_idx % log_interval == 0:
             if verbosity == "all":

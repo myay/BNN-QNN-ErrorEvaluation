@@ -1,7 +1,9 @@
-# Python 3.6. Tested with: torch 1.4.0, torchvision 0.5.0, numpy 1.18.2, matplotlib 3.3.4 (CUDA 10.1).
-# Install the PyTorch build that matches your CUDA version (see https://pytorch.org/get-started/previous-versions/).
-# The CUDA kernels in code/cuda/ are not on PyPI; build them with code/cuda/install_kernels.sh after installing these.
-torch>=1.4,<1.6
-torchvision>=0.5,<0.7
-numpy>=1.18,<1.20
-matplotlib>=3.3,<3.4
+# Tested with Python 3.11: torch 2.5.1 (CUDA 12.4), torchvision 0.20.1, numpy 2.4, matplotlib 3.11.
+# The CNN/BNN part also runs with the original setup: Python 3.6, torch 1.4/1.5, torchvision 0.5/0.6, numpy 1.18,
+# matplotlib 3.3 (CUDA 10.1).
+# Install the PyTorch build that matches your CUDA version first (https://pytorch.org/get-started/locally/).
+# The CUDA kernels in code/cuda/ are not on PyPI; build them after installing these (see README.md).
+torch>=1.4
+torchvision>=0.5
+numpy>=1.18
+matplotlib>=3.3

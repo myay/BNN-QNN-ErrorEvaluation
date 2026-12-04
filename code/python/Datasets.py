@@ -10,6 +10,12 @@ Transforms (unchanged from the former run scripts):
                                    pass (and every point of the bit-error sweep) see different
                                    images. Kept on purpose so results stay comparable with the
                                    former scripts; to be fixed separately.
+  IMAGENET (ILSVRC2012, 1000 classes): <data_dir>/imagenet/{ILSVRC2012_img_train,ILSVRC2012_img_val}
+                                   (class folders, e.g. a symlink). Train: RandomResizedCrop(224, bicubic) +
+                                   flip; test: Resize(248, bicubic) + CenterCrop(224) (timm DeiT, crop 0.9);
+                                   ImageNet Normalize. No automatic download.
+  WIKITEXT2 (language model)     : WikiText-2 raw (Salesforce/wikitext on the Hugging Face hub, downloaded on
+                                   first use); tokenized and cut into windows in llm.py, not here.
 """
 import os
 
@@ -25,6 +31,8 @@ DATASET_INFO = {
     "CIFAR10": (3, 32, 10),
     "CIFAR100": (3, 32, 100),
     "IMAGENETTE": (3, 64, 10),
+    "IMAGENET": (3, 224, 1000),
+    "WIKITEXT2": (None, None, None),     # language modelling (llm.py), no image geometry
 }
 DATASET_NAMES = tuple(DATASET_INFO)
 
@@ -34,7 +42,22 @@ _ALIASES = {
     "MNIST": "MNIST", "KMNIST": "KMNIST", "SVHN": "SVHN",
     "CIFAR10": "CIFAR10", "CIFAR-10": "CIFAR10", "CIFAR100": "CIFAR100", "CIFAR-100": "CIFAR100",
     "IMAGENETTE": "IMAGENETTE", "IMAGENETTE2": "IMAGENETTE",
+    "IMAGENET": "IMAGENET", "IMAGENET1K": "IMAGENET", "IMAGENET-1K": "IMAGENET", "ILSVRC2012": "IMAGENET",
+    "WIKITEXT2": "WIKITEXT2", "WIKITEXT-2": "WIKITEXT2",
 }
+
+IMAGENET_MEAN, IMAGENET_STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
+
+
+def imagenet_transforms(size=224, crop_pct=0.9):
+    """(train, test) transforms of the pretrained DeiT / ViT models (timm defaults, bicubic)."""
+    bic = transforms.InterpolationMode.BICUBIC
+    norm = transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD)
+    t_train = transforms.Compose([transforms.RandomResizedCrop(size, interpolation=bic),
+                                  transforms.RandomHorizontalFlip(), transforms.ToTensor(), norm])
+    t_test = transforms.Compose([transforms.Resize(int(size / crop_pct), interpolation=bic),
+                                 transforms.CenterCrop(size), transforms.ToTensor(), norm])
+    return t_train, t_test
 
 
 def canonical_dataset(name):
@@ -95,7 +118,25 @@ def get_datasets(name, data_dir="data", image_size=None, download=True):
                               "no automatic download)".format(root, root, root))
         return (datasets.ImageFolder(os.path.join(root, "train"), transform=t),
                 datasets.ImageFolder(os.path.join(root, "val"), transform=t))
+    if name == "IMAGENET":
+        root = os.path.join(data_dir, "imagenet")
+        dirs = [os.path.join(root, d) for d in ("ILSVRC2012_img_train", "ILSVRC2012_img_val")]
+        for d in dirs:
+            if not os.path.isdir(d):
+                raise IOError("ImageNet not found: expected class folders in {} (no automatic download)".format(d))
+        t_train, t_test = imagenet_transforms(image_size or 224)
+        return datasets.ImageFolder(dirs[0], transform=t_train), datasets.ImageFolder(dirs[1], transform=t_test)
+    if name == "WIKITEXT2":
+        raise ValueError("WIKITEXT2 is a language-modelling dataset; it is loaded by llm.py (models with task 'lm')")
     raise ValueError("Unknown dataset {!r}".format(name))
+
+
+def random_subset(dataset, n, seed=0):
+    """A fixed random subset of n samples (all if n is None or >= len(dataset)); same subset for every run."""
+    if n is None or n >= len(dataset):
+        return dataset
+    idx = torch.randperm(len(dataset), generator=torch.Generator().manual_seed(seed))[:n].tolist()
+    return torch.utils.data.Subset(dataset, idx)
 
 
 def get_loaders(train_set, test_set, batch_size, test_batch_size, num_workers=1):

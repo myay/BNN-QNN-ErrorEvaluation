@@ -1,0 +1,6 @@
+# Additional packages for deit_tiny and qwen3_0.6b (need torch >= 2.0).
+# Tested: timm 1.0.31, transformers 4.57.6, huggingface_hub 0.36.2, pyarrow 26.0.1.
+timm>=0.9
+transformers>=4.51
+huggingface_hub
+pyarrow

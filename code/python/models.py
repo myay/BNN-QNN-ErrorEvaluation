@@ -24,7 +24,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from QuantizedNN import QuantizedLinear, QuantizedConv2d, QuantizedActivation
+from QuantizedNN import (QuantizedLinear, QuantizedConv2d, QuantizedActivation, quantize, apply_error_model,
+                         check_quantization)
 from Utils import Scale
 from QuantMethods import make_binary_methods, make_quantized_methods, VALID_BITS
 
@@ -440,6 +441,138 @@ class QNN_MobileNetV2(UniformQuantizedNet):
 
 
 # --------------------------------------------------------------------------
+# DeiT / ViT (ImageNet-1k, 224x224), pretrained timm weights
+# --------------------------------------------------------------------------
+def dequantize_codes(codes, ref, bits):
+    """unsigned integer codes (0 .. 2^bits-1) of the framework quantizer -> weight values, using the per-tensor
+    min/max of the floating-point reference tensor `ref` (the quantizer's own range)."""
+    lo, hi = ref.min().detach(), ref.max().detach()
+    return codes * ((hi - lo) / (2 ** bits - 1)) + lo
+
+
+class _DequantMixin(object):
+    """Value-preserving variant of QuantizedLinear / QuantizedConv2d for pretrained networks.
+
+    The framework layers compute with the integer codes of the quantizer (unsigned codes without errors, signed
+    codes after the error model's decode); networks trained from scratch with BatchNorm absorb that per-layer
+    scale. A pretrained network without BatchNorm (ViT) needs the actual values, so here the codes - with bit
+    flips injected by the same CUDA kernel (quantizationFI.bfi_8bit via the error model) - are mapped back through
+    the tensor's min/max: standard per-tensor uniform affine quantization with faults in the stored codes.
+    Without quantization (quantize_train/eval False) the layer is a plain float layer without errors.
+    """
+    dequant = True
+
+    def _dq_params(self):
+        bits = self.quantization.bits
+        qw = quantize(self.weight, self.quantization)
+        qb = quantize(self.bias, self.quantization)
+        if self.error_model is not None:
+            off = 2 ** (bits - 1)            # the error model returns signed codes (decode); shift back to unsigned
+            qw = apply_error_model(qw, self.error_model) + off
+            qb = apply_error_model(qb, self.error_model) + off
+        return dequantize_codes(qw, self.weight, bits), dequantize_codes(qb, self.bias, bits)
+
+    def _use_q(self):
+        return check_quantization(self.quantize_train, self.quantize_eval, self.training)
+
+
+class DequantLinear(_DequantMixin, QuantizedLinear):
+    def forward(self, x):
+        if not self._use_q():
+            return F.linear(x, self.weight, self.bias)
+        w, b = self._dq_params()
+        return F.linear(x, w, b)
+
+
+class DequantConv2d(_DequantMixin, QuantizedConv2d):
+    def forward(self, x):
+        if not self._use_q():
+            w, b = self.weight, self.bias
+        else:
+            w, b = self._dq_params()
+        return F.conv2d(x, w, b, self.stride, self.padding, self.dilation, self.groups)
+
+
+class QNN_DeiT(UniformQuantizedNet):
+    """Vision transformer (DeiT-Tiny by default: patch 16, width 192, depth 12, 3 heads, MLP ratio 4).
+
+    Same computation as timm's `deit_tiny_patch16_224` (pre-norm blocks, fused qkv, GELU MLP, class token,
+    LayerNorm eps 1e-6), built from value-preserving quantized layers (DequantConv2d / DequantLinear): the patch
+    embedding, qkv / attention projection / fc1 / fc2 of every block and the head carry the quantization and the
+    bit-error model (weights and biases, per-tensor min/max). LayerNorm, class token and position embedding stay
+    in floating point without errors (as BatchNorm in the CNNs).
+    All layers are direct children (flat names b<i>_qkv, b<i>_proj, b<i>_fc1, b<i>_fc2, b<i>_ln1, b<i>_ln2).
+    `pretrained=True` loads the timm ImageNet-1k weights (needs `pip install timm` and network access once).
+    Requires PyTorch >= 2.0 (scaled_dot_product_attention).
+    """
+
+    def __init__(self, bits=8, num_classes=1000, in_channels=3, input_size=224, patch=16, dim=192, depth=12,
+                 heads=3, mlp_ratio=4, pretrained=False, timm_name="deit_tiny_patch16_224",
+                 quantize_train=True, quantize_eval=True, name="QNN_DeiT_Tiny"):
+        super(QNN_DeiT, self).__init__(bits, quantize_train, quantize_eval, name)
+        self.depth, self.heads, self.dim = depth, heads, dim
+        n_tok = (input_size // patch) ** 2 + 1
+        self.patch = self.dqconv(in_channels, dim, kernel_size=patch, stride=patch, padding=0)
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, dim))
+        self.pos_embed = nn.Parameter(torch.zeros(1, n_tok, dim))
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        nn.init.trunc_normal_(self.cls_token, std=1e-6)
+        hid = int(dim * mlp_ratio)
+        for i in range(depth):
+            setattr(self, "b%d_ln1" % i, nn.LayerNorm(dim, eps=1e-6))
+            setattr(self, "b%d_qkv" % i, self.dqlinear(dim, 3 * dim))
+            setattr(self, "b%d_proj" % i, self.dqlinear(dim, dim))
+            setattr(self, "b%d_ln2" % i, nn.LayerNorm(dim, eps=1e-6))
+            setattr(self, "b%d_fc1" % i, self.dqlinear(dim, hid))
+            setattr(self, "b%d_fc2" % i, self.dqlinear(hid, dim))
+        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        self.head = self.dqlinear(dim, num_classes)
+        if pretrained:
+            import timm
+            sd = timm.create_model(timm_name, pretrained=True, num_classes=num_classes).state_dict()
+            self.load_state_dict(self.from_timm_state_dict(sd))
+
+    def dqlinear(self, *args, **kwargs):
+        return DequantLinear(*args, quantization=self.quantization, error_model=self.error_model,
+                             quantize_train=self.q_train, quantize_eval=self.q_test, **kwargs)
+
+    def dqconv(self, *args, **kwargs):
+        return DequantConv2d(*args, quantization=self.quantization, error_model=self.error_model,
+                             quantize_train=self.q_train, quantize_eval=self.q_test, **kwargs)
+
+    def _attn(self, x, i):
+        B, N, C = x.shape
+        qkv = getattr(self, "b%d_qkv" % i)(x).reshape(B, N, 3, self.heads, C // self.heads).permute(2, 0, 3, 1, 4)
+        x = F.scaled_dot_product_attention(qkv[0], qkv[1], qkv[2])
+        return getattr(self, "b%d_proj" % i)(x.transpose(1, 2).reshape(B, N, C))
+
+    def forward(self, x):
+        x = self.patch(x).flatten(2).transpose(1, 2)
+        x = torch.cat([self.cls_token.expand(x.shape[0], -1, -1), x], dim=1) + self.pos_embed
+        for i in range(self.depth):
+            x = x + self._attn(getattr(self, "b%d_ln1" % i)(x), i)
+            h = F.gelu(getattr(self, "b%d_fc1" % i)(getattr(self, "b%d_ln2" % i)(x)))
+            x = x + getattr(self, "b%d_fc2" % i)(h)
+        return self.head(self.norm(x)[:, 0])
+
+    @staticmethod
+    def from_timm_state_dict(sd):
+        """timm VisionTransformer state_dict -> state_dict of this class."""
+        out = {"cls_token": sd["cls_token"], "pos_embed": sd["pos_embed"],
+               "patch.weight": sd["patch_embed.proj.weight"], "patch.bias": sd["patch_embed.proj.bias"],
+               "norm.weight": sd["norm.weight"], "norm.bias": sd["norm.bias"],
+               "head.weight": sd["head.weight"], "head.bias": sd["head.bias"]}
+        names = {"norm1": "ln1", "attn.qkv": "qkv", "attn.proj": "proj", "norm2": "ln2", "mlp.fc1": "fc1",
+                 "mlp.fc2": "fc2"}
+        for k, v in sd.items():
+            if k.startswith("blocks."):
+                i, rest = k[len("blocks."):].split(".", 1)
+                mod, w = rest.rsplit(".", 1)
+                out["b%s_%s.%s" % (i, names[mod], w)] = v
+        return out
+
+
+# --------------------------------------------------------------------------
 # Registry of model-dependent details
 # --------------------------------------------------------------------------
 def error_grid(divisor, count):
@@ -451,14 +584,22 @@ class ModelSpec(object):
     """Everything that depends on (architecture, kind)."""
 
     def __init__(self, cls, default_dataset, model_kwargs=None, default_bits=None, optimizer="adam",
-                 hparams=None, error_rates=None):
+                 hparams=None, error_rates=None, task="classification", scheduler="step", weight_decay=0.0,
+                 clip_grad=None, train_samples=None, test_samples=None, num_workers=None):
         self.cls = cls
         self.default_dataset = default_dataset
         self.model_kwargs = dict(model_kwargs or {})
         self.default_bits = default_bits
-        self.optimizer = optimizer          # "adam" or "clippy"
+        self.optimizer = optimizer          # "adam", "clippy" or "adamw"
         self.hparams = dict(hparams or {})  # recommended batch_size/epochs/lr/step_size/gamma
         self.error_rates = error_rates      # default bit-error sweep grid
+        self.task = task                    # "classification" (run_master loop) or "lm" (llm.py)
+        self.scheduler = scheduler          # "step" (StepLR(step_size, gamma)) or "cosine" (over all epochs)
+        self.weight_decay = weight_decay
+        self.clip_grad = clip_grad          # max gradient norm, None = no clipping
+        self.train_samples = train_samples  # default random subset sizes (None = full split)
+        self.test_samples = test_samples
+        self.num_workers = num_workers      # default DataLoader workers (None = run_master default)
 
 
 def _hp(batch_size, epochs, lr, step_size, gamma):
@@ -498,6 +639,20 @@ MODEL_REGISTRY = {
         QUANTIZED: ModelSpec(QNN_MobileNetV2, "CIFAR10", default_bits=4,
                              model_kwargs={"head_width": 4, "name": "QNN_MobileNetV2_CIFAR10_2x"},
                              hparams=_hp(128, 100, 0.001, 10, 0.5), error_rates=error_grid(8000, 61)),
+    },
+    "deit_tiny": {
+        # fine-tuning of the pretrained timm weights (not training from scratch): AdamW, cosine schedule,
+        # weight decay 0.05, gradient clipping 1.0, 300 random training images per class on average (300k)
+        QUANTIZED: ModelSpec(QNN_DeiT, "IMAGENET", default_bits=8, model_kwargs={"pretrained": True},
+                             optimizer="adamw", hparams=_hp(128, 5, 1e-5, 1, 1.0), scheduler="cosine",
+                             weight_decay=0.05, clip_grad=1.0, train_samples=300000, test_samples=10000,
+                             num_workers=16, error_rates=error_grid(100000, 41)),
+    },
+    "qwen3_0.6b": {
+        # pretrained Qwen/Qwen3-0.6B-Base, every linear layer and the (tied) embedding stored as per-row 8-bit
+        # codes; evaluation only (perplexity on WikiText-2), see llm.py
+        QUANTIZED: ModelSpec(None, "WIKITEXT2", default_bits=8, task="lm", hparams=_hp(1, 0, 0.0, 1, 1.0),
+                             error_rates=[0.0, 1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2]),
     },
 }
 
@@ -570,6 +725,9 @@ def get_model(name, kind, bits=None, num_classes=10, in_channels=None, input_siz
     kwargs.update(overrides)
     if kind == QUANTIZED:
         kwargs["bits"] = bits
+    if spec.task == "lm":
+        import llm
+        return llm.QNN_Qwen3(bits=bits, **{k: v for k, v in overrides.items()})
     return spec.cls(**kwargs)
 
 
