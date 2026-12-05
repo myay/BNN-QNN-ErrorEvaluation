@@ -16,6 +16,7 @@ rates are worth sweeping.
 * [Fault model](#fault-model)
 * [Outputs and summary tables](#outputs-and-summary-tables)
 * [Known issues](#known-issues)
+* [Open improvements](#open-improvements)
 * [Code structure](#code-structure)
 
 ## Installation
@@ -53,7 +54,17 @@ PyTorch >= 2.0.
    (2.4 GB) is downloaded to `<data-dir>/SpeechCommands/` on first use; the first run decodes the selected clips
    once into a cache of 1.3 GB there (about 1 min).
 
-Quick check that everything works (one training batch, two error rates, ~1 min):
+Quick check that everything works (about 20 s on an A100, needs no data except FashionMNIST, ~30 MB):
+```
+python3 scripts/smoke_test.py
+```
+It checks that the kernels flip bits at the requested rate, builds every model of the zoo and runs one training
+step and forward passes without and with bit errors on random inputs (output shape, finite gradients, Clippy
+clipping, that the error rate reaches every quantized layer and that resetting it restores the clean output), and
+trains BNN and 4-bit QNN `vgg3` for 300 batches on FashionMNIST (clean accuracy >= 75 %, near chance at p = 0.3).
+Options: `--only vgg3,dscnn` (subset), `--no-accuracy` (no data at all), `--datasets` (one real test batch of every
+model's default dataset that is on disk), `--lm` (Qwen3-0.6B, downloads ~1.2 GB), `-v` (tracebacks). Exit code 1
+if a check failed; run it after changing the models or the framework. One full `run_master.py` pass:
 ```
 python3 run_master.py --model=vgg3 --type=binary --epochs=1 --dry-run --error-rates=0,0.05
 ```
@@ -314,6 +325,29 @@ python3 scripts/plot_error_tolerance.py paper_runs                 # figure, tik
   blocks of 16,384 rows (the Qwen3 embedding has 151,936 rows); keep this in mind for other very large tensors.
 * `--test-batch-size` changes how often a fresh fault pattern is drawn (once per batch), not the error rate.
 
+## Open improvements
+
+Suggestions for extending the zoo (not done yet):
+
+* **Several training seeds.** Every row of the robustness table comes from one trained model (seed 1). Training
+  e.g. 3 seeds per model and reporting mean +- std of the clean accuracy and of `p_tol` would show which
+  differences between methods are larger than the seed-to-seed variation.
+* **Released checkpoints.** Publishing the trained models (all CNNs together are well below 200 MB, e.g. as a
+  GitHub release) would let users start fault-injection campaigns with `--load-model-path` without retraining, and
+  make the table reproducible up to the fault-pattern noise.
+* **Speech Commands download.** `kws.py` downloads over http without a checksum and extracts with
+  `tarfile.extractall` without `filter="data"` (Python >= 3.12 warns). Use https, verify a sha256 and pass the
+  filter.
+* **Reproducible fault patterns.** The bit-flip kernels are seeded from the clock (see Known issues); a seed
+  argument in `code/cuda` would make sweeps of a fixed checkpoint repeatable. Until then, compare means over
+  `--test-errors` >= 5 fault patterns.
+* **Error-aware training rows.** The table has plain training only; adding e.g. BNN and 8-bit `vgg3` trained with
+  `--train-error-rate` would show the effect of the most common baseline.
+* **Lower bit widths.** All QNN rows are 8 bit; 4-bit rows (e.g. `vgg3`, `vgg7`, `dscnn`) would cover the setting
+  most bit-error papers use.
+* **Quickstart.** A five-line quickstart at the top of this README (install, one train-and-sweep command, the
+  summary table).
+
 ## Code structure
 
 * `run_master.py`: command line, training and bit-error evaluation (classification); dispatches language models to
@@ -327,7 +361,7 @@ python3 scripts/plot_error_tolerance.py paper_runs                 # figure, tik
 * `code/python/QuantMethods.py`: wrappers around the binarization/quantization and error-injection kernels
 * `code/python/QuantizedNN.py`, `code/python/Utils.py`: quantized layers, losses and helpers
 * `code/cuda/`: CUDA kernels
-* `scripts/`: experiments of the MCEL paper, plotting, `tolerance_table.py`
+* `scripts/`: experiments of the MCEL paper, plotting, `tolerance_table.py`, `smoke_test.py`
 
 The code is an extension based on the MNIST example in https://github.com/pytorch/examples/tree/master/mnist.
 
