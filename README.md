@@ -110,7 +110,7 @@ python3 run_master.py --model=vgg3 --type=binary --test-errors=5 --error-rates=0
 python3 run_master.py --model=vgg7 --type=binary --test-errors=5 --error-rates=0,0.001,0.003,0.01,0.02,0.03,0.05,0.1,0.15
 
 # wide VGG7 on CIFAR-10
-python3 run_master.py --model=vgg7_wide --type=binary --test-errors=5 --error-rates=0,0.003,0.01,0.02,0.03,0.05,0.1,0.15
+python3 run_master.py --model=vgg7_wide --type=binary --test-errors=5 --error-rates=0,0.001,0.003,0.01,0.02,0.03,0.05,0.07,0.1,0.15
 
 # ResNet-18 on Imagenette 64x64 (SPICE-Torch schedule: 300 epochs; use --num-workers for JPEG decoding)
 python3 run_master.py --model=resnet18 --type=binary --num-workers=8 --save-model --test-errors=5 \
@@ -175,12 +175,12 @@ pretrained weights.
 
 | model | type | dataset | bits (default) | optimizer | batch | epochs | lr | schedule | weight decay | grad. clip | data |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| `fc` | binary | FashionMNIST | 1 | Clippy | 256 | 5 | 1e-3 | step 2, x0.5 | 0 | - | full |
+| `fc` | binary | FashionMNIST | 1 | Clippy | 256 | 100 | 1e-3 | step 25, x0.5 | 0 | - | full |
 | `vgg3` | binary | FashionMNIST | 1 | Clippy | 256 | 50 | 1e-3 | step 5, x0.5 | 0 | - | full |
 | `vgg3` | quantized | FashionMNIST | 4 | Clippy | 256 | 10 | 1e-4 | step 5, x0.5 | 0 | - | full |
-| `vgg7` | binary | SVHN | 1 | Adam | 256 | 100 | 1e-3 | step 10, x0.5 | 0 | - | full |
+| `vgg7` | binary | SVHN | 1 | Clippy | 256 | 100 | 1e-3 | step 10, x0.5 | 0 | - | full |
 | `vgg7` | quantized | SVHN | 8 | Adam | 256 | 50 | 1e-3 | step 5, x0.25 | 0 | - | full |
-| `vgg7_wide` | binary | CIFAR-10 | 1 | Clippy | 256 | 5 | 1e-3 | step 2, x0.5 | 0 | - | full |
+| `vgg7_wide` | binary | CIFAR-10 | 1 | Clippy | 256 | 200 | 1e-3 | step 50, x0.5 | 0 | - | full |
 | `resnet18` | binary | Imagenette 64 | 1 | Clippy | 128 | 300 | 1e-3 | step 50, x0.5 | 0 | - | full |
 | `resnet18` | quantized | Imagenette 64 | 4 | Adam | 64 | 50 | 1e-3 | step 10, x0.5 | 0 | - | full |
 | `mobilenetv2` | binary | Imagenette 64 | 1 | Clippy | 128 | 200 | 1e-3 | step 50, x0.5 | 0 | - | full |
@@ -191,7 +191,8 @@ pretrained weights.
 
 Augmentation: CIFAR random crop (pad 4) + flip; Imagenette resize to 64x64 + flip; ImageNet RandomResizedCrop(224)
 + flip for training and resize 248 / center crop 224 for testing (timm DeiT); MNIST-type and SVHN none.
-"Clippy" is Adam (see [Known issues](#known-issues)). The bit width of a quantized model is a free choice
+"Clippy" is Adam with the latent conv / linear weights clipped to [-1, 1] after every step (standard for BNNs).
+All BNN schedules run until the test accuracy has converged. The bit width of a quantized model is a free choice
 (`--bits=2..8`); the schedule does not change with it.
 
 Schedules used in our papers (override the defaults on the command line):
@@ -212,12 +213,12 @@ code for QNNs. A sweep is informative from about `p_tol(0.5)` / 3 up to the rate
 
 | model | type | dataset | clean | p_tol(0.5) | p_tol(1) | p_tol(2) | p_tol(5) | useful sweep range |
 |---|---|---|---|---|---|---|---|---|
-| `fc` | binary | FashionMNIST | 88.41 % | 1.1e-2 | 3.9e-2 | 6.7e-2 | 1.1e-1 | 3e-3 .. 0.3 |
-| `vgg3` | binary | FashionMNIST | 90.18 % | 5.7e-3 | 1.2e-2 | 2.2e-2 | 5.5e-2 | 2e-3 .. 0.2 |
-| `vgg7` | binary | SVHN | 90.19 % | 4.1e-3 | 8.5e-3 | 1.8e-2 | 3.1e-2 | 1e-3 .. 0.15 |
-| `vgg7_wide` | binary | CIFAR-10 | 73.66 % | 9.8e-3 | 1.5e-2 | 2.2e-2 | 3.5e-2 | 3e-3 .. 0.15 |
-| `resnet18` | binary | Imagenette 64 | 68.90 % | 2.9e-3 | 1.1e-2 | 1.6e-2 | 3.0e-2 | 1e-3 .. 0.15 |
-| `mobilenetv2` | binary | Imagenette 64 | 68.67 % | 3.2e-3 | 4.4e-3 | 8.4e-3 | 1.5e-2 | 1e-3 .. 0.15 |
+| `fc` | binary | FashionMNIST | 89.41 % | 1.9e-2 | 3.0e-2 | 4.8e-2 | 8.5e-2 | 3e-3 .. 0.3 |
+| `vgg3` | binary | FashionMNIST | 89.74 % | 6.5e-3 | 1.4e-2 | 2.8e-2 | 4.8e-2 | 2e-3 .. 0.2 |
+| `vgg7` | binary | SVHN | 90.37 % | 5.1e-3 | 1.0e-2 | 1.8e-2 | 3.2e-2 | 1e-3 .. 0.15 |
+| `vgg7_wide` | binary | CIFAR-10 | 87.78 % | 4.2e-3 | 1.0e-2 | 1.6e-2 | 2.6e-2 | 1e-3 .. 0.15 |
+| `resnet18` | binary | Imagenette 64 | 69.10 % | 3.6e-3 | 7.6e-3 | 1.4e-2 | 3.7e-2 | 1e-3 .. 0.2 |
+| `mobilenetv2` | binary | Imagenette 64 | 68.87 % | 1.8e-3 | 3.1e-3 | 8.3e-3 | 1.4e-2 | 5e-4 .. 0.1 |
 | `vgg3` | 8 bit | FashionMNIST | 91.02 % | 3.1e-4 | 4.4e-4 | 8.3e-4 | 4.2e-3 | 1e-4 .. 0.05 |
 | `vgg7` | 8 bit | SVHN | 93.95 % | 1.9e-4 | 3.5e-4 | 6.5e-4 | 1.5e-3 | 3e-5 .. 0.02 |
 | `resnet18` | 8 bit | Imagenette 64 | 78.86 % | 4.7e-5 | 8.9e-5 | 1.5e-4 | 3.6e-4 | 1e-5 .. 0.02 |
@@ -275,8 +276,8 @@ python3 scripts/plot_error_tolerance.py paper_runs                 # figure, tik
 * The bit-flip kernels are seeded from the clock: results under bit errors vary from run to run even with a fixed
   `--seed` (use `--test-errors`). `--deterministic` makes the training itself reproducible.
 * Imagenette uses a random horizontal flip also for the test set (kept for comparability with earlier results).
-* `Utils.Clippy` is meant to clip the weights to [-1, 1] after each Adam step, but uses the non-in-place
-  `clamp`, so it currently behaves exactly like Adam (kept as is so that earlier results stay reproducible).
+* `Utils.Clippy` used the non-in-place `clamp` until 2026-12 and therefore behaved exactly like Adam; it now clips
+  the conv / linear weights in place. Results of earlier Clippy runs are Adam results.
 * The bit-flip kernel derives a per-element seed from the element's index; for tensors whose first dimension is
   larger than about 120,000 the seed overflows and fewer bits are flipped. `llm.py` therefore injects faults in
   blocks of 16,384 rows (the Qwen3 embedding has 151,936 rows); keep this in mind for other very large tensors.

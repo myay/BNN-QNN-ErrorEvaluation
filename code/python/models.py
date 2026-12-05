@@ -762,17 +762,18 @@ MODEL_REGISTRY = {
                              hparams=_hp(256, 10, 0.0001, 5, 0.5), error_rates=error_grid(100, 31)),
     },
     "vgg7": {
-        BINARY: ModelSpec(BNN_VGG7, "SVHN", hparams=_hp(256, 100, 0.001, 10, 0.5),
+        BINARY: ModelSpec(BNN_VGG7, "SVHN", optimizer="clippy", hparams=_hp(256, 100, 0.001, 10, 0.5),
                           error_rates=error_grid(200, 41)),
         QUANTIZED: ModelSpec(QNN_VGG7, "SVHN", default_bits=8, hparams=_hp(256, 50, 0.001, 5, 0.25),
                              error_rates=error_grid(2000, 41)),
     },
     "vgg7_wide": {
-        BINARY: ModelSpec(BNN_VGG7Wide, "CIFAR10", optimizer="clippy", hparams=_hp(256, 5, 0.001, 2, 0.5),
+        # CapMin (Yayla et al., TCASAI 2025) schedule: 200 epochs, lr halved every 50 (5 epochs: 73.7 %)
+        BINARY: ModelSpec(BNN_VGG7Wide, "CIFAR10", optimizer="clippy", hparams=_hp(256, 200, 0.001, 50, 0.5),
                           error_rates=error_grid(200, 41)),
     },
     "fc": {
-        BINARY: ModelSpec(BNN_FC, "FMNIST", optimizer="clippy", hparams=_hp(256, 5, 0.001, 2, 0.5),
+        BINARY: ModelSpec(BNN_FC, "FMNIST", optimizer="clippy", hparams=_hp(256, 100, 0.001, 25, 0.5),
                           error_rates=error_grid(100, 31)),
     },
     "resnet18": {

@@ -231,11 +231,16 @@ class Scale(nn.Module):
         return input * self.scale
 
 class Clippy(torch.optim.Adam):
+    """Adam followed by clipping of the latent (real-valued) weights to [-1, 1] after every step, as usual for
+    BNNs (BinaryConnect / BinaryNet). Only weight tensors of conv / linear layers (dim > 1) are clipped;
+    BatchNorm parameters, biases and the output Scale (all 1-d) are not."""
     def step(self, closure=None):
         loss = super(Clippy, self).step(closure=closure)
-        for group in self.param_groups:
-            for p in group['params']:
-                p.data.clamp(-1,1)
+        with torch.no_grad():
+            for group in self.param_groups:
+                for p in group['params']:
+                    if p.dim() > 1:
+                        p.clamp_(-1, 1)
         return loss
 
 class Criterion:

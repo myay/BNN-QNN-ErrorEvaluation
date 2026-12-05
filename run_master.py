@@ -129,8 +129,9 @@ def build_parser():
     g.add_argument("--gamma", type=float, default=None, metavar="M",
                    help="StepLR decay factor (default: model-specific)")
     g.add_argument("--optimizer", type=str.lower, default=None, choices=OPTIMIZERS,
-                   help="'adam', 'clippy' (Adam, as in Utils.Clippy) or 'adamw' (default: model-specific: "
-                        "clippy for vgg3/vgg7_wide/fc and the BNN resnet18/mobilenetv2, adamw for deit_tiny, adam otherwise)")
+                   help="'adam', 'clippy' (Adam + clipping of the conv / linear weights to [-1, 1], Utils.Clippy) "
+                        "or 'adamw' (default: model-specific: clippy for all BNNs and the QNN vgg3, adamw for "
+                        "deit_tiny, adam otherwise)")
     g.add_argument("--scheduler", type=str.lower, default=None, choices=SCHEDULERS,
                    help="'step' (StepLR with --step-size/--gamma) or 'cosine' (cosine decay over all epochs) "
                         "(default: model-specific: cosine for deit_tiny, step otherwise)")
