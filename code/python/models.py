@@ -589,6 +589,89 @@ class BNN_MobileNetV2(BinarizedNet):
 
 
 # --------------------------------------------------------------------------
+# DS-CNN (keyword spotting, Speech Commands v2, 49 x 10 MFCC input)
+# --------------------------------------------------------------------------
+# (channels, number of depthwise-separable blocks, stride of the first conv, stride of the first block)
+DSCNN_SIZES = {"L": (276, 5, (2, 1), (2, 2)),     # Hello Edge DS-CNN-L (Zhang et al., 2017)
+               "S": (64, 4, (2, 2), (1, 1))}      # Hello Edge DS-CNN-S / MLPerf Tiny KWS reference
+
+
+class BNN_DSCNN(BinarizedNet):
+    """Binarized DS-CNN (Hello Edge, Zhang et al. 2017) for 12-class keyword spotting on 1 x 49 x 10 MFCCs.
+
+    10x4 first conv, depthwise-separable blocks (3x3 depthwise + 1x1 pointwise conv, each followed by BatchNorm),
+    global average pool, FC. All conv / FC weights, including the first and the last layer, are {-1,+1} with bit
+    errors; every conv except the first and the FC see {-1,+1} inputs (BatchNorm -> Hardtanh -> sign). size 'L'
+    (276 channels, 5 blocks, default) or 'S' (64 channels, 4 blocks, the MLPerf Tiny model); width multiplies the
+    channels (the zoo default is width 2: 88 % vs 83 % at width 1 after 30 epochs). shortcut=True adds a real-valued
+    identity shortcut around every depthwise and pointwise conv (Bi-Real-Net style); it lowered the accuracy here
+    (80 % vs 83 %), so the plain DS-CNN is the default.
+    """
+
+    def __init__(self, num_classes=12, in_channels=1, input_size=49, size="L", width=1.0, shortcut=False,
+                 scale_init=1e-3, quantize_train=True, quantize_eval=True, name=None):
+        super(BNN_DSCNN, self).__init__(quantize_train, quantize_eval, name or "BNN_DSCNN_" + size)
+        c, n, s0, s1 = DSCNN_SIZES[size]
+        c = int(round(c * width))
+        self.shortcut = shortcut
+        self.htanh = nn.Hardtanh()
+        self.sign = self.qact()
+        self.conv1 = self.qconv(in_channels, c, kernel_size=(10, 4), stride=s0, padding=(5, 1), bias=False)
+        self.bn1 = nn.BatchNorm2d(c)
+        self.dw = nn.ModuleList([self.qconv(c, c, 3, s1 if i == 0 else 1, 1, groups=c, bias=False)
+                                 for i in range(n)])
+        self.bn_dw = nn.ModuleList([nn.BatchNorm2d(c) for _ in range(n)])
+        self.pw = nn.ModuleList([self.qconv(c, c, 1, bias=False) for _ in range(n)])
+        self.bn_pw = nn.ModuleList([nn.BatchNorm2d(c) for _ in range(n)])
+        self.fc = self.qlinear(c, num_classes, bias=False)
+        self.scale = Scale(init_value=scale_init)
+
+    def b(self, x):
+        return self.sign(self.htanh(x))
+
+    def forward(self, x):
+        x = self.bn1(self.conv1(x))
+        for dw, bdw, pw, bpw in zip(self.dw, self.bn_dw, self.pw, self.bn_pw):
+            y = bdw(dw(self.b(x)))
+            x = y + x if self.shortcut and y.shape == x.shape else y
+            y = bpw(pw(self.b(x)))
+            x = y + x if self.shortcut else y
+        x = F.adaptive_avg_pool2d(x, 1)
+        x = torch.flatten(x, 1)
+        return self.scale(self.fc(self.b(x)))
+
+
+class QNN_DSCNN(UniformQuantizedNet):
+    """DS-CNN (Hello Edge) with `bits`-bit weights for 12-class keyword spotting on 1 x 49 x 10 MFCCs: 10x4 first
+    conv, depthwise-separable blocks (3x3 depthwise + 1x1 pointwise, BatchNorm + ReLU after each), global average
+    pool, FC. size 'L' (default) or 'S' (MLPerf Tiny)."""
+
+    def __init__(self, bits=8, num_classes=12, in_channels=1, input_size=49, size="L", width=1.0, scale_init=1e-3,
+                 quantize_train=True, quantize_eval=True, name=None):
+        super(QNN_DSCNN, self).__init__(bits, quantize_train, quantize_eval, name or "QNN_DSCNN_" + size)
+        c, n, s0, s1 = DSCNN_SIZES[size]
+        c = int(round(c * width))
+        self.relu = nn.ReLU(inplace=True)
+        self.conv1 = self.qconv(in_channels, c, kernel_size=(10, 4), stride=s0, padding=(5, 1))
+        self.bn1 = nn.BatchNorm2d(c)
+        self.dw = nn.ModuleList([self.qconv(c, c, 3, s1 if i == 0 else 1, 1, groups=c) for i in range(n)])
+        self.bn_dw = nn.ModuleList([nn.BatchNorm2d(c) for _ in range(n)])
+        self.pw = nn.ModuleList([self.qconv(c, c, 1) for _ in range(n)])
+        self.bn_pw = nn.ModuleList([nn.BatchNorm2d(c) for _ in range(n)])
+        self.fc = self.qlinear(c, num_classes)
+        self.scale = Scale(init_value=scale_init)
+
+    def forward(self, x):
+        x = self.relu(self.bn1(self.conv1(x)))
+        for dw, bdw, pw, bpw in zip(self.dw, self.bn_dw, self.pw, self.bn_pw):
+            x = self.relu(bdw(dw(x)))
+            x = self.relu(bpw(pw(x)))
+        x = F.adaptive_avg_pool2d(x, 1)
+        x = torch.flatten(x, 1)
+        return self.scale(self.fc(x))
+
+
+# --------------------------------------------------------------------------
 # DeiT / ViT (ImageNet-1k, 224x224), pretrained timm weights
 # --------------------------------------------------------------------------
 def dequantize_codes(codes, ref, bits):
@@ -796,6 +879,14 @@ MODEL_REGISTRY = {
         QUANTIZED: ModelSpec(QNN_MobileNetV2, "CIFAR10", default_bits=4,
                              model_kwargs={"head_width": 4, "name": "QNN_MobileNetV2_CIFAR10_2x"},
                              hparams=_hp(128, 100, 0.001, 10, 0.5), error_rates=error_grid(8000, 61)),
+    },
+    "dscnn": {
+        # keyword spotting (Speech Commands v2, 12 classes), Hello Edge DS-CNN-L
+        BINARY: ModelSpec(BNN_DSCNN, "SPEECHCOMMANDS", optimizer="clippy", model_kwargs={"width": 2.0},
+                          hparams=_hp(256, 100, 0.001, 25, 0.5),
+                          error_rates=error_grid(1000, 41)),
+        QUANTIZED: ModelSpec(QNN_DSCNN, "SPEECHCOMMANDS", default_bits=8, hparams=_hp(256, 100, 0.001, 25, 0.5),
+                             error_rates=error_grid(2000, 41)),
     },
     "deit_tiny": {
         # fine-tuning of the pretrained timm weights (not training from scratch): AdamW, cosine schedule,

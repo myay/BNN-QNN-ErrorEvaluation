@@ -1,0 +1,4 @@
+# Additional package for the keyword-spotting model dscnn (Speech Commands v2): only the MFCC transform is used.
+# Install the torchaudio build that matches your torch version exactly (tested: torch 2.5.1 + torchaudio 2.5.1,
+# e.g. pip install torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124).
+torchaudio

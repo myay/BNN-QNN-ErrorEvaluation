@@ -4,7 +4,7 @@ the stored weights. Training, error-aware training and fault-injection campaigns
 `run_master.py`, with CUDA kernels for binarization, quantization and bit-flip injection.
 
 The model zoo covers CNNs trained from scratch (VGG3, VGG7, ResNet-18, MobileNetV2, as BNN and/or 2-8-bit QNN), a
-pretrained vision transformer (DeiT-Tiny, 8 bit) and a pretrained language model (Qwen3-0.6B, 8 bit, per-row
+keyword-spotting DS-CNN on audio (Speech Commands, BNN and QNN), a pretrained vision transformer (DeiT-Tiny, 8 bit) and a pretrained language model (Qwen3-0.6B, 8 bit, per-row
 quantization). For each model the README lists the training schedule and how robust it is, i.e. which bit error
 rates are worth sweeping.
 
@@ -26,7 +26,9 @@ PyTorch >= 2.0.
 
 1. Install PyTorch for your CUDA version (https://pytorch.org/get-started/locally/), then
    `pip install -r requirements.txt`. For DeiT and Qwen3 also `pip install -r requirements-transformers.txt`
-   (timm, transformers, huggingface_hub, pyarrow).
+   (timm, transformers, huggingface_hub, pyarrow), for the keyword-spotting DS-CNN `pip install -r
+   requirements-audio.txt` (torchaudio; install the build that matches your torch version, otherwise pip replaces
+   torch).
 2. Build the four CUDA kernels (binarization, quantization and their bit-flip variants). They need the CUDA toolkit
    (nvcc) of the CUDA version PyTorch was built with and pybind11:
    ```
@@ -47,7 +49,9 @@ PyTorch >= 2.0.
    full-size version, resized to 64x64 on the fly). ImageNet-1k must be in
    `<data-dir>/imagenet/{ILSVRC2012_img_train,ILSVRC2012_img_val}` with one folder per class (a symlink to an
    existing copy is fine). WikiText-2 and the pretrained DeiT / Qwen3 weights are downloaded from the Hugging Face
-   hub on first use (cached in `~/.cache/huggingface`; set `HF_HOME` to move the cache).
+   hub on first use (cached in `~/.cache/huggingface`; set `HF_HOME` to move the cache). Speech Commands v2
+   (2.4 GB) is downloaded to `<data-dir>/SpeechCommands/` on first use; the first run decodes the selected clips
+   once into a cache of 1.3 GB there (about 1 min).
 
 Quick check that everything works (one training batch, two error rates, ~1 min):
 ```
@@ -68,6 +72,8 @@ python3 run_master.py --model=vgg3 --type=binary --epochs=1 --dry-run --error-ra
 | `mobilenetv2` | quantized (2-8 bit) | CIFAR-10 | 3x32x32 | from scratch | 0.12 M | 10 conv + 1 linear |
 | `mobilenetv2_2x` | quantized (2-8 bit) | CIFAR-10 | 3x32x32 | from scratch | 0.2 M | 10 conv + 1 linear |
 | `deit_tiny` | quantized (2-8 bit, default 8) | ImageNet-1k | 3x224x224 | fine-tuned from timm | 5.7 M | patch embedding + 48 linear + head |
+| `dscnn` | binary | Speech Commands v2 (12 kw.) | 1x49x10 MFCC | from scratch | 1.6 M (width 2) | 11 conv + 1 linear |
+| `dscnn` | quantized (2-8 bit, default 8) | Speech Commands v2 (12 kw.) | 1x49x10 MFCC | from scratch | 0.42 M | 11 conv + 1 linear |
 | `qwen3_0.6b` | quantized (2-8 bit, default 8, per row) | WikiText-2 | 2048 tokens | pretrained, evaluation only | 596 M | 196 linear + tied embedding |
 
 * The BNN `resnet18` is the binarized ResNet-18 of
@@ -81,7 +87,14 @@ python3 run_master.py --model=vgg3 --type=binary --epochs=1 --dry-run --error-ra
   each depthwise conv (Bi-Real-Net style), stay real-valued. `--model-args=width=1` gives the 2.2 M-parameter
   variant (about 6 points lower), `--model-args=dw_shortcut=0` removes the depthwise shortcuts. The QNN
   `mobilenetv2` is the reduced CIFAR-10 network of the MCEL paper.
-* For `resnet18`, `mobilenetv2`, `vgg3` and `vgg7` the `--type` must be given.
+* For `resnet18`, `mobilenetv2`, `dscnn`, `vgg3` and `vgg7` the `--type` must be given.
+* `dscnn` is the DS-CNN-L of "Hello Edge" (Zhang et al., 2017): a 10x4 conv and 5 depthwise-separable blocks with 276
+  channels, global average pool, FC; `--model-args=size=S` gives the 64-channel MLPerf Tiny DS-CNN-S. Task: 12-class
+  keyword spotting on Speech Commands v2 as in Hello Edge / MLPerf Tiny (10 keywords, "silence", "unknown"; 10 MFCCs
+  of 40 mel bands, 30 ms window, 20 ms hop; official test list, 4,888 clips; details in `code/python/kws.py`). The
+  BNN (width 2) binarizes all weights including the first and last layer and all inputs except those of the first
+  conv; at width 1 it reaches about 5 points less (`--model-args=width=1`). The 8-bit DS-CNN-L reaches 94.7 %, close
+  to the 95.4 % of the floating-point DS-CNN-L in Hello Edge.
 * `--model-args=k=v,...` passes extra constructor arguments to the model class (e.g. `width`, `head_width`).
 * `deit_tiny` computes exactly as timm's `deit_tiny_patch16_224` (72.2 % top-1 in float32) but its patch embedding,
   attention and MLP linears and the head are stored as 8-bit codes with bit errors; codes are mapped back to values
@@ -119,6 +132,10 @@ python3 run_master.py --model=resnet18 --type=binary --num-workers=8 --save-mode
 # MobileNetV2 (width 2) on Imagenette 64x64 (200 epochs, ~1.6 h on an A100)
 python3 run_master.py --model=mobilenetv2 --type=binary --num-workers=8 --save-model --test-errors=5 \
     --error-rates=0,0.001,0.003,0.01,0.02,0.03,0.05,0.07,0.1,0.15
+
+# DS-CNN-L (width 2) on Speech Commands v2, keyword spotting (100 epochs, ~15 min on an A100)
+python3 run_master.py --model=dscnn --type=binary --num-workers=8 --save-model --test-errors=5 \
+    --error-rates=0,0.001,0.003,0.01,0.02,0.03,0.05,0.07,0.1,0.15
 ```
 
 ### QNNs with 8-bit weights (one command per model)
@@ -149,6 +166,10 @@ python3 run_master.py --model=deit_tiny --save-model --test-errors=3 \
 python3 run_master.py --model=deit_tiny --train-model=0 --test-errors=3 \
     --error-rates=0,0.000003,0.00001,0.00003,0.0001,0.0003,0.001
 
+# DS-CNN-L on Speech Commands v2, keyword spotting (100 epochs, ~15 min on an A100)
+python3 run_master.py --model=dscnn --type=quantized --bits=8 --num-workers=8 --test-errors=5 \
+    --error-rates=0,0.0001,0.0003,0.001,0.002,0.003,0.005,0.01,0.02
+
 # Qwen3-0.6B-Base on WikiText-2 (perplexity, 32 windows of 2048 tokens; evaluation only, ~10 min on an A100)
 python3 run_master.py --model=qwen3_0.6b --train-model=0 --test-errors=2 \
     --error-rates=0,0.000003,0.00001,0.00003,0.0001,0.0003,0.001,0.003,0.01
@@ -168,29 +189,37 @@ cross-entropy), `cel` (cross-entropy) and `mhl` (modified hinge loss for BNNs, `
 
 ## Hyperparameters and schedules
 
+All models are trained with the default loss `--criterion=celm --margin-param=0`: MCEL with margin m = 0, i.e.
+cross-entropy on the logits after a soft clamp to [-100, 100] (100 tanh(z / 100)), which is effectively plain
+cross-entropy (`--criterion=cel`). Margins (`--margin-param` > 0) and the hinge loss (`--criterion=mhl`) are options,
+not defaults; with `mhl --margin-param=128` the BNN VGG3 / VGG7 reached about 1 / 9 points less accuracy here.
+
 Options that are not given take the model-specific defaults below (`python3 run_master.py --help` prints the same
 table). The learning rate follows StepLR (multiplied by `gamma` every `step` epochs) unless the scheduler is
 cosine. All BNN and QNN models start from random initialization; `deit_tiny` and `qwen3_0.6b` start from
 pretrained weights.
 
-| model | type | dataset | bits (default) | optimizer | batch | epochs | lr | schedule | weight decay | grad. clip | data |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| `fc` | binary | FashionMNIST | 1 | Clippy | 256 | 100 | 1e-3 | step 25, x0.5 | 0 | - | full |
-| `vgg3` | binary | FashionMNIST | 1 | Clippy | 256 | 50 | 1e-3 | step 5, x0.5 | 0 | - | full |
-| `vgg3` | quantized | FashionMNIST | 4 | Clippy | 256 | 10 | 1e-4 | step 5, x0.5 | 0 | - | full |
-| `vgg7` | binary | SVHN | 1 | Clippy | 256 | 100 | 1e-3 | step 10, x0.5 | 0 | - | full |
-| `vgg7` | quantized | SVHN | 8 | Adam | 256 | 50 | 1e-3 | step 5, x0.25 | 0 | - | full |
-| `vgg7_wide` | binary | CIFAR-10 | 1 | Clippy | 256 | 200 | 1e-3 | step 50, x0.5 | 0 | - | full |
-| `resnet18` | binary | Imagenette 64 | 1 | Clippy | 128 | 300 | 1e-3 | step 50, x0.5 | 0 | - | full |
-| `resnet18` | quantized | Imagenette 64 | 4 | Adam | 64 | 50 | 1e-3 | step 10, x0.5 | 0 | - | full |
-| `mobilenetv2` | binary | Imagenette 64 | 1 | Clippy | 128 | 200 | 1e-3 | step 50, x0.5 | 0 | - | full |
-| `mobilenetv2` | quantized | CIFAR-10 | 4 | Adam | 128 | 100 | 1e-3 | step 10, x0.5 | 0 | - | full |
-| `mobilenetv2_2x` | quantized | CIFAR-10 | 4 | Adam | 128 | 100 | 1e-3 | step 10, x0.5 | 0 | - | full |
-| `deit_tiny` | quantized | ImageNet-1k | 8 | AdamW | 128 | 5 | 1e-5 | cosine | 0.05 | 1.0 | 300k train / 10k test images |
-| `qwen3_0.6b` | quantized | WikiText-2 | 8 | - | - | - | - | - | - | - | 32 x 2048 test tokens |
+| model | type | dataset | bits (default) | optimizer | loss | batch | epochs | lr | schedule | weight decay | grad. clip | data |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `fc` | binary | FashionMNIST | 1 | Clippy | MCEL, m=0 | 256 | 100 | 1e-3 | step 25, x0.5 | 0 | - | full |
+| `vgg3` | binary | FashionMNIST | 1 | Clippy | MCEL, m=0 | 256 | 50 | 1e-3 | step 5, x0.5 | 0 | - | full |
+| `vgg3` | quantized | FashionMNIST | 4 | Clippy | MCEL, m=0 | 256 | 10 | 1e-4 | step 5, x0.5 | 0 | - | full |
+| `vgg7` | binary | SVHN | 1 | Clippy | MCEL, m=0 | 256 | 100 | 1e-3 | step 10, x0.5 | 0 | - | full |
+| `vgg7` | quantized | SVHN | 8 | Adam | MCEL, m=0 | 256 | 50 | 1e-3 | step 5, x0.25 | 0 | - | full |
+| `vgg7_wide` | binary | CIFAR-10 | 1 | Clippy | MCEL, m=0 | 256 | 200 | 1e-3 | step 50, x0.5 | 0 | - | full |
+| `resnet18` | binary | Imagenette 64 | 1 | Clippy | MCEL, m=0 | 128 | 300 | 1e-3 | step 50, x0.5 | 0 | - | full |
+| `resnet18` | quantized | Imagenette 64 | 4 | Adam | MCEL, m=0 | 64 | 50 | 1e-3 | step 10, x0.5 | 0 | - | full |
+| `mobilenetv2` | binary | Imagenette 64 | 1 | Clippy | MCEL, m=0 | 128 | 200 | 1e-3 | step 50, x0.5 | 0 | - | full |
+| `mobilenetv2` | quantized | CIFAR-10 | 4 | Adam | MCEL, m=0 | 128 | 100 | 1e-3 | step 10, x0.5 | 0 | - | full |
+| `mobilenetv2_2x` | quantized | CIFAR-10 | 4 | Adam | MCEL, m=0 | 128 | 100 | 1e-3 | step 10, x0.5 | 0 | - | full |
+| `deit_tiny` | quantized | ImageNet-1k | 8 | AdamW | MCEL, m=0 | 128 | 5 | 1e-5 | cosine | 0.05 | 1.0 | 300k train / 10k test images |
+| `dscnn` | binary | Speech Commands v2 | 1 | Clippy | MCEL, m=0 | 256 | 100 | 1e-3 | step 25, x0.5 | 0 | - | full |
+| `dscnn` | quantized | Speech Commands v2 | 8 | Adam | MCEL, m=0 | 256 | 100 | 1e-3 | step 25, x0.5 | 0 | - | full |
+| `qwen3_0.6b` | quantized | WikiText-2 | 8 | - | - | - | - | - | - | - | - | 32 x 2048 test tokens |
 
 Augmentation: CIFAR random crop (pad 4) + flip; Imagenette resize to 64x64 + flip; ImageNet RandomResizedCrop(224)
-+ flip for training and resize 248 / center crop 224 for testing (timm DeiT); MNIST-type and SVHN none.
++ flip for training and resize 248 / center crop 224 for testing (timm DeiT); Speech Commands time shift (+-100 ms)
++ background noise (p = 0.8, volume <= 0.1) for training; MNIST-type and SVHN none.
 "Clippy" is Adam with the latent conv / linear weights clipped to [-1, 1] after every step (standard for BNNs).
 All BNN schedules run until the test accuracy has converged. The bit width of a quantized model is a free choice
 (`--bits=2..8`); the schedule does not change with it.
@@ -205,8 +234,8 @@ Schedules used in our papers (override the defaults on the command line):
 
 ## Robustness: which bit error rates to test
 
-Measured with the commands above (default schedules, seed 1, plain training without bit errors; 3 fault patterns
-per error rate). `p_tol(delta)` is the largest bit error rate at which the mean accuracy drops by at most `delta`
+Measured with the commands above (default schedules, seed 1, loss MCEL with m = 0, i.e. effectively plain
+cross-entropy, no margin and no hinge loss; plain training without bit errors; 3 fault patterns per error rate). `p_tol(delta)` is the largest bit error rate at which the mean accuracy drops by at most `delta`
 percentage points from the clean accuracy (Qwen3: perplexity increase of at most `delta` percent), log-interpolated
 between the evaluated rates. Error rates are per stored bit: per binarized weight for BNNs, per bit of each n-bit
 code for QNNs. A sweep is informative from about `p_tol(0.5)` / 3 up to the rate where the network collapses.
@@ -225,6 +254,8 @@ code for QNNs. A sweep is informative from about `p_tol(0.5)` / 3 up to the rate
 | `mobilenetv2` | 8 bit | CIFAR-10 | 83.39 % | < 1e-5 | 1.3e-5 | 2.8e-5 | 1.7e-4 | 3e-6 .. 0.01 |
 | `mobilenetv2_2x` | 8 bit | CIFAR-10 | 83.29 % | < 1e-5 | 2.0e-5 | 4.6e-5 | 1.6e-4 | 3e-6 .. 0.01 |
 | `deit_tiny` | 8 bit | ImageNet-1k (10k val.) | 72.54 % | 1.9e-5 | 3.3e-5 | 5.6e-5 | 1.3e-4 | 3e-6 .. 1e-3 |
+| `dscnn` | binary | Speech Commands v2 | 90.02 % | 5.2e-3 | 8.8e-3 | 1.3e-2 | 2.2e-2 | 1e-3 .. 0.15 |
+| `dscnn` | 8 bit | Speech Commands v2 | 94.72 % | 3.1e-4 | 6.0e-4 | 1.2e-3 | 2.3e-3 | 1e-4 .. 0.02 |
 | `qwen3_0.6b` | 8 bit (per row) | WikiText-2 | ppl 12.80 | < 1e-5 | 1.2e-5 | 2.3e-5 | 5.0e-5 | 3e-6 .. 3e-3 |
 
 "< 1e-5": the budget is already exceeded at the smallest evaluated rate (1e-5). "Useful sweep range": from about
@@ -291,6 +322,7 @@ python3 scripts/plot_error_tolerance.py paper_runs                 # figure, tik
   defaults above, and the value-preserving quantized layers of DeiT (`DequantLinear`, `DequantConv2d`)
 * `code/python/llm.py`: per-row quantized language models with bit errors, WikiText-2 perplexity
 * `code/python/Datasets.py`: datasets, data loaders, fixed random subsets
+* `code/python/kws.py`: Speech Commands v2 keyword-spotting dataset (12 classes, MFCC features)
 * `code/python/TrainTest.py`: training, testing and the bit-error sweep
 * `code/python/QuantMethods.py`: wrappers around the binarization/quantization and error-injection kernels
 * `code/python/QuantizedNN.py`, `code/python/Utils.py`: quantized layers, losses and helpers

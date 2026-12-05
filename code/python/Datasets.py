@@ -14,6 +14,8 @@ Transforms (unchanged from the former run scripts):
                                    (class folders, e.g. a symlink). Train: RandomResizedCrop(224, bicubic) +
                                    flip; test: Resize(248, bicubic) + CenterCrop(224) (timm DeiT, crop 0.9);
                                    ImageNet Normalize. No automatic download.
+  SPEECHCOMMANDS (keyword spotting): Speech Commands v2, 12 classes, 1 x 49 x 10 MFCCs; train: time shift +
+                                   background noise; see kws.py (downloaded on first use, 2.4 GB).
   WIKITEXT2 (language model)     : WikiText-2 raw (Salesforce/wikitext on the Hugging Face hub, downloaded on
                                    first use); tokenized and cut into windows in llm.py, not here.
 """
@@ -32,6 +34,7 @@ DATASET_INFO = {
     "CIFAR100": (3, 32, 100),
     "IMAGENETTE": (3, 64, 10),
     "IMAGENET": (3, 224, 1000),
+    "SPEECHCOMMANDS": (1, 49, 12),       # keyword spotting: 49 x 10 MFCCs (kws.py)
     "WIKITEXT2": (None, None, None),     # language modelling (llm.py), no image geometry
 }
 DATASET_NAMES = tuple(DATASET_INFO)
@@ -44,6 +47,7 @@ _ALIASES = {
     "IMAGENETTE": "IMAGENETTE", "IMAGENETTE2": "IMAGENETTE",
     "IMAGENET": "IMAGENET", "IMAGENET1K": "IMAGENET", "IMAGENET-1K": "IMAGENET", "ILSVRC2012": "IMAGENET",
     "WIKITEXT2": "WIKITEXT2", "WIKITEXT-2": "WIKITEXT2",
+    "SPEECHCOMMANDS": "SPEECHCOMMANDS", "SPEECH_COMMANDS": "SPEECHCOMMANDS", "KWS": "SPEECHCOMMANDS",
 }
 
 IMAGENET_MEAN, IMAGENET_STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
@@ -126,6 +130,9 @@ def get_datasets(name, data_dir="data", image_size=None, download=True):
                 raise IOError("ImageNet not found: expected class folders in {} (no automatic download)".format(d))
         t_train, t_test = imagenet_transforms(image_size or 224)
         return datasets.ImageFolder(dirs[0], transform=t_train), datasets.ImageFolder(dirs[1], transform=t_test)
+    if name == "SPEECHCOMMANDS":
+        from kws import get_kws_datasets
+        return get_kws_datasets(data_dir)
     if name == "WIKITEXT2":
         raise ValueError("WIKITEXT2 is a language-modelling dataset; it is loaded by llm.py (models with task 'lm')")
     raise ValueError("Unknown dataset {!r}".format(name))

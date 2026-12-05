@@ -78,10 +78,10 @@ def build_parser():
                    help="architecture (required). Choices: %(choices)s")
     g.add_argument("--type", dest="type", type=str.lower, default=None, choices=KINDS,
                    help="'binary' (BNN, {-1,+1}) or 'quantized' (QNN, uniform n-bit). "
-                        "Default: the only type the model has; required if it has both (vgg3, vgg7, resnet18, mobilenetv2)")
+                        "Default: the only type the model has; required if it has both (vgg3, vgg7, resnet18, mobilenetv2, dscnn)")
     g.add_argument("--bits", type=int, default=None,
                    help="bit width of a quantized model ({}). Default: model-specific "
-                        "(vgg3: 4, vgg7: 8, resnet18/mobilenetv2*: 4, deit_tiny/qwen3_0.6b: 8). Not allowed with --type=binary "
+                        "(vgg3: 4, vgg7: 8, resnet18/mobilenetv2*: 4, dscnn/deit_tiny/qwen3_0.6b: 8). Not allowed with --type=binary "
                         "(error)".format(", ".join(str(b) for b in VALID_BITS)))
     g.add_argument("--load-model-path", type=str, default=None,
                    help="state_dict to load right after building the model (before training/testing). "
