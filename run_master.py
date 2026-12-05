@@ -78,7 +78,7 @@ def build_parser():
                    help="architecture (required). Choices: %(choices)s")
     g.add_argument("--type", dest="type", type=str.lower, default=None, choices=KINDS,
                    help="'binary' (BNN, {-1,+1}) or 'quantized' (QNN, uniform n-bit). "
-                        "Default: the only type the model has; required if it has both (vgg3, vgg7, resnet18)")
+                        "Default: the only type the model has; required if it has both (vgg3, vgg7, resnet18, mobilenetv2)")
     g.add_argument("--bits", type=int, default=None,
                    help="bit width of a quantized model ({}). Default: model-specific "
                         "(vgg3: 4, vgg7: 8, resnet18/mobilenetv2*: 4, deit_tiny/qwen3_0.6b: 8). Not allowed with --type=binary "
@@ -89,6 +89,10 @@ def build_parser():
     g.add_argument("--pretrained", type=int, default=None, choices=(0, 1),
                    help="load pretrained weights for models that have them (deit_tiny: timm ImageNet-1k) "
                         "(default: 1 for deit_tiny; ignored by other models)")
+    g.add_argument("--model-args", type=str, default="", metavar="K=V,...",
+                   help="extra constructor arguments of the model class, e.g. 'width=2,dw_shortcut=0' for the BNN "
+                        "mobilenetv2 or 'head_width=4' for the QNN mobilenetv2 (values are Python literals; "
+                        "default: none)")
     g.add_argument("--hf-model", type=str, default="Qwen/Qwen3-0.6B-Base",
                    help="Hugging Face causal LM for --model=qwen3_0.6b (default: Qwen/Qwen3-0.6B-Base)")
     g.add_argument("--train-model", type=int, default=1, choices=(0, 1),
@@ -126,7 +130,7 @@ def build_parser():
                    help="StepLR decay factor (default: model-specific)")
     g.add_argument("--optimizer", type=str.lower, default=None, choices=OPTIMIZERS,
                    help="'adam', 'clippy' (Adam, as in Utils.Clippy) or 'adamw' (default: model-specific: "
-                        "clippy for vgg3/vgg7_wide/fc and the BNN resnet18, adamw for deit_tiny, adam otherwise)")
+                        "clippy for vgg3/vgg7_wide/fc and the BNN resnet18/mobilenetv2, adamw for deit_tiny, adam otherwise)")
     g.add_argument("--scheduler", type=str.lower, default=None, choices=SCHEDULERS,
                    help="'step' (StepLR with --step-size/--gamma) or 'cosine' (cosine decay over all epochs) "
                         "(default: model-specific: cosine for deit_tiny, step otherwise)")
@@ -273,6 +277,19 @@ def create_exp_file(output_dir, model_name):
     return path
 
 
+def parse_model_args(text):
+    """'a=1,b=x' -> {'a': 1, 'b': 'x'} (values parsed as Python literals where possible)"""
+    import ast
+    out = {}
+    for item in filter(None, (t.strip() for t in text.split(","))):
+        k, _, v = item.partition("=")
+        try:
+            out[k.strip()] = ast.literal_eval(v.strip())
+        except (ValueError, SyntaxError):
+            out[k.strip()] = v.strip()
+    return out
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -321,6 +338,7 @@ def main(argv=None):
     extra = {}
     if "pretrained" in spec.model_kwargs and args.pretrained is not None:
         extra["pretrained"] = bool(args.pretrained)
+    extra.update(parse_model_args(args.model_args))
     model = get_model(args.model, args.type, args.bits, num_classes=num_classes,
                       in_channels=in_channels, input_size=input_size, **extra).to(device)
     criterion = make_criterion(args.criterion, None if args.criterion == "cel" else args.margin_param)

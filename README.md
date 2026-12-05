@@ -64,6 +64,7 @@ python3 run_master.py --model=vgg3 --type=binary --epochs=1 --dry-run --error-ra
 | `vgg7_wide` | binary | CIFAR-10 | 3x32x32 | from scratch | 13.0 M | 6 conv + 2 linear |
 | `resnet18` | binary | Imagenette | 3x64x64 | from scratch | 11.2 M | 20 conv + 1 linear |
 | `resnet18` | quantized (2-8 bit) | Imagenette | 3x64x64 | from scratch | 11.2 M | 20 conv + 1 linear |
+| `mobilenetv2` | binary | Imagenette | 3x64x64 | from scratch | 8.7 M (width 2) | 52 conv + 1 linear |
 | `mobilenetv2` | quantized (2-8 bit) | CIFAR-10 | 3x32x32 | from scratch | 0.12 M | 10 conv + 1 linear |
 | `mobilenetv2_2x` | quantized (2-8 bit) | CIFAR-10 | 3x32x32 | from scratch | 0.2 M | 10 conv + 1 linear |
 | `deit_tiny` | quantized (2-8 bit, default 8) | ImageNet-1k | 3x224x224 | fine-tuned from timm | 5.7 M | patch embedding + 48 linear + head |
@@ -73,7 +74,15 @@ python3 run_master.py --model=vgg3 --type=binary --epochs=1 --dry-run --error-ra
   [SPICE-Torch](https://github.com/myay/SPICE-Torch/blob/main/code/python/Models.py) (basic blocks without bias,
   max-pool before stage 4 and at the end), with the bit-error model attached to all binarized layers and a learnable
   output scale as in the other BNNs. The QNN `resnet18` is a different, CIFAR-style ResNet-18 (ReLU, average pool).
-  For `resnet18`, `vgg3` and `vgg7` the `--type` must be given.
+* The BNN `mobilenetv2` is a full MobileNetV2 (17 inverted-residual blocks, strides adapted to 64x64 inputs, total
+  stride 8) at width 2. All convolutions (including depthwise) and the classifier, also the first and the last layer,
+  have {-1,+1} weights with bit errors, and every conv except the stem sees {-1,+1} inputs; this is the hardest
+  setting on purpose (worst case). The block outputs (linear bottlenecks) and the shortcuts, including one around
+  each depthwise conv (Bi-Real-Net style), stay real-valued. `--model-args=width=1` gives the 2.2 M-parameter
+  variant (about 6 points lower), `--model-args=dw_shortcut=0` removes the depthwise shortcuts. The QNN
+  `mobilenetv2` is the reduced CIFAR-10 network of the MCEL paper.
+* For `resnet18`, `mobilenetv2`, `vgg3` and `vgg7` the `--type` must be given.
+* `--model-args=k=v,...` passes extra constructor arguments to the model class (e.g. `width`, `head_width`).
 * `deit_tiny` computes exactly as timm's `deit_tiny_patch16_224` (72.2 % top-1 in float32) but its patch embedding,
   attention and MLP linears and the head are stored as 8-bit codes with bit errors; codes are mapped back to values
   through each tensor's min/max (no BatchNorm absorbs the scale here). LayerNorms, class token and position
@@ -106,6 +115,10 @@ python3 run_master.py --model=vgg7_wide --type=binary --test-errors=5 --error-ra
 # ResNet-18 on Imagenette 64x64 (SPICE-Torch schedule: 300 epochs; use --num-workers for JPEG decoding)
 python3 run_master.py --model=resnet18 --type=binary --num-workers=8 --save-model --test-errors=5 \
     --error-rates=0,0.001,0.003,0.01,0.02,0.03,0.05,0.07,0.1,0.15
+
+# MobileNetV2 (width 2) on Imagenette 64x64 (200 epochs, ~1.6 h on an A100)
+python3 run_master.py --model=mobilenetv2 --type=binary --num-workers=8 --save-model --test-errors=5 \
+    --error-rates=0,0.001,0.003,0.01,0.02,0.03,0.05,0.07,0.1,0.15
 ```
 
 ### QNNs with 8-bit weights (one command per model)
@@ -123,7 +136,7 @@ python3 run_master.py --model=resnet18 --type=quantized --bits=8 --num-workers=8
     --error-rates=0,0.00001,0.00003,0.0001,0.0003,0.001,0.003,0.01,0.02
 
 # MobileNetV2 (reduced) on CIFAR-10, and its variant with a 4x wider head
-python3 run_master.py --model=mobilenetv2 --bits=8 --test-errors=5 \
+python3 run_master.py --model=mobilenetv2 --type=quantized --bits=8 --test-errors=5 \
     --error-rates=0,0.000003,0.00001,0.00003,0.0001,0.0003,0.001,0.003,0.01
 python3 run_master.py --model=mobilenetv2_2x --bits=8 --test-errors=5 \
     --error-rates=0,0.000003,0.00001,0.00003,0.0001,0.0003,0.001,0.003,0.01
@@ -170,6 +183,7 @@ pretrained weights.
 | `vgg7_wide` | binary | CIFAR-10 | 1 | Clippy | 256 | 5 | 1e-3 | step 2, x0.5 | 0 | - | full |
 | `resnet18` | binary | Imagenette 64 | 1 | Clippy | 128 | 300 | 1e-3 | step 50, x0.5 | 0 | - | full |
 | `resnet18` | quantized | Imagenette 64 | 4 | Adam | 64 | 50 | 1e-3 | step 10, x0.5 | 0 | - | full |
+| `mobilenetv2` | binary | Imagenette 64 | 1 | Clippy | 128 | 200 | 1e-3 | step 50, x0.5 | 0 | - | full |
 | `mobilenetv2` | quantized | CIFAR-10 | 4 | Adam | 128 | 100 | 1e-3 | step 10, x0.5 | 0 | - | full |
 | `mobilenetv2_2x` | quantized | CIFAR-10 | 4 | Adam | 128 | 100 | 1e-3 | step 10, x0.5 | 0 | - | full |
 | `deit_tiny` | quantized | ImageNet-1k | 8 | AdamW | 128 | 5 | 1e-5 | cosine | 0.05 | 1.0 | 300k train / 10k test images |
@@ -203,6 +217,7 @@ code for QNNs. A sweep is informative from about `p_tol(0.5)` / 3 up to the rate
 | `vgg7` | binary | SVHN | 90.19 % | 4.1e-3 | 8.5e-3 | 1.8e-2 | 3.1e-2 | 1e-3 .. 0.15 |
 | `vgg7_wide` | binary | CIFAR-10 | 73.66 % | 9.8e-3 | 1.5e-2 | 2.2e-2 | 3.5e-2 | 3e-3 .. 0.15 |
 | `resnet18` | binary | Imagenette 64 | 68.90 % | 2.9e-3 | 1.1e-2 | 1.6e-2 | 3.0e-2 | 1e-3 .. 0.15 |
+| `mobilenetv2` | binary | Imagenette 64 | 68.67 % | 3.2e-3 | 4.4e-3 | 8.4e-3 | 1.5e-2 | 1e-3 .. 0.15 |
 | `vgg3` | 8 bit | FashionMNIST | 91.02 % | 3.1e-4 | 4.4e-4 | 8.3e-4 | 4.2e-3 | 1e-4 .. 0.05 |
 | `vgg7` | 8 bit | SVHN | 93.95 % | 1.9e-4 | 3.5e-4 | 6.5e-4 | 1.5e-3 | 3e-5 .. 0.02 |
 | `resnet18` | 8 bit | Imagenette 64 | 78.86 % | 4.7e-5 | 8.9e-5 | 1.5e-4 | 3.6e-4 | 1e-5 .. 0.02 |

@@ -504,6 +504,90 @@ class QNN_MobileNetV2(UniformQuantizedNet):
         return self.scale(x)
 
 
+class _BNNInvertedResidual(nn.Module):
+    """Binarized inverted-residual block of BNN_MobileNetV2: 1x1 expand -> 3x3 depthwise -> 1x1 project, each conv
+    with {-1,+1} weights and {-1,+1} inputs (BatchNorm -> Hardtanh -> sign in front of every conv), followed by
+    BatchNorm. The block output (linear bottleneck) and the shortcuts stay real-valued (Bi-Real-Net style):
+    identity shortcut around the block when the shape is kept, and (dw_shortcut) around the depthwise conv."""
+
+    def __init__(self, net, cin, cout, stride, expand, dw_shortcut=True):
+        super(_BNNInvertedResidual, self).__init__()
+        hidden = cin * expand
+        self.expand, self.dw_shortcut = expand != 1, dw_shortcut and stride == 1
+        self.residual = stride == 1 and cin == cout
+        self.htanh = nn.Hardtanh()
+        self.qact = net.qact()
+        self.bn_in = nn.BatchNorm2d(cin)
+        if self.expand:
+            self.pw1 = net.qconv(cin, hidden, kernel_size=1, bias=False)
+            self.bn1 = nn.BatchNorm2d(hidden)
+        self.dw = net.qconv(hidden, hidden, kernel_size=3, stride=stride, padding=1, groups=hidden, bias=False)
+        self.bn2 = nn.BatchNorm2d(hidden)
+        self.pw2 = net.qconv(hidden, cout, kernel_size=1, bias=False)
+        self.bn3 = nn.BatchNorm2d(cout)
+
+    def b(self, x):
+        return self.qact(self.htanh(x))
+
+    def forward(self, x):
+        h = self.b(self.bn_in(x))
+        if self.expand:
+            h = self.bn1(self.pw1(h))
+            h = self.b(h) if not self.dw_shortcut else h
+        y = self.bn2(self.dw(self.b(h) if self.dw_shortcut or not self.expand else h))
+        if self.dw_shortcut:
+            y = y + h
+        y = self.bn3(self.pw2(self.b(y)))
+        return x + y if self.residual else y
+
+
+# MobileNetV2 configuration (expansion t, channels c, blocks n, stride s); strides adapted to 64x64 inputs
+MOBILENETV2_CFG = ((1, 16, 1, 1), (6, 24, 2, 1), (6, 32, 3, 2), (6, 64, 4, 2), (6, 96, 3, 1), (6, 160, 3, 2),
+                   (6, 320, 1, 1))
+
+
+class BNN_MobileNetV2(BinarizedNet):
+    """Binarized MobileNetV2 (full 17-block network) for Imagenette 64x64.
+
+    Stem 3x3 conv (stride 1, the raw image as input, binary weights), 17 binarized inverted-residual blocks
+    (_BNNInvertedResidual; total stride 8: 64x64 -> 8x8), 1x1 head conv, global average pool, binarized FC and a
+    learnable output Scale. All conv / FC weights, including the first and the last layer, are {-1,+1} and are
+    subject to the bit-error model; the inputs of all convs and of the FC (except the stem) are {-1,+1}. BatchNorm
+    parameters, the real-valued shortcut additions and the pooling are fault-free. `width` multiplies all channels.
+    """
+
+    def __init__(self, num_classes=10, in_channels=3, input_size=64, width=1.0, dw_shortcut=True, head=1280,
+                 scale_init=1e-3, quantize_train=True, quantize_eval=True, name="BNN_MobileNetV2"):
+        super(BNN_MobileNetV2, self).__init__(quantize_train, quantize_eval, name)
+        self.htanh = nn.Hardtanh()
+        ch = lambda c: int(round(c * width))
+        cin = ch(32)
+        self.conv1 = self.qconv(in_channels, cin, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(cin)
+        blocks = []
+        for t, c, n, s in MOBILENETV2_CFG:
+            for i in range(n):
+                blocks.append(_BNNInvertedResidual(self, cin, ch(c), s if i == 0 else 1, t, dw_shortcut))
+                cin = ch(c)
+        self.blocks = nn.Sequential(*blocks)
+        chead = ch(head) if width > 1 else head
+        self.bn_head_in = nn.BatchNorm2d(cin)
+        self.qact_head = self.qact()
+        self.conv_head = self.qconv(cin, chead, kernel_size=1, bias=False)
+        self.bn_head = nn.BatchNorm2d(chead)
+        self.qact_fc = self.qact()
+        self.fc = self.qlinear(chead, num_classes, bias=False)
+        self.scale = Scale(init_value=scale_init)
+
+    def forward(self, x):
+        x = self.bn1(self.conv1(x))
+        x = self.blocks(x)
+        x = self.bn_head(self.conv_head(self.qact_head(self.htanh(self.bn_head_in(x)))))
+        x = F.adaptive_avg_pool2d(x, 1)
+        x = torch.flatten(x, 1)
+        return self.scale(self.fc(self.qact_fc(self.htanh(x))))
+
+
 # --------------------------------------------------------------------------
 # DeiT / ViT (ImageNet-1k, 224x224), pretrained timm weights
 # --------------------------------------------------------------------------
@@ -700,6 +784,10 @@ MODEL_REGISTRY = {
                              error_rates=error_grid(2000, 41)),
     },
     "mobilenetv2": {
+        # BNN: full MobileNetV2 at width 2 (width 1 reached ~54 % vs ~60 % after 30 epochs), ResNet-18 schedule
+        BINARY: ModelSpec(BNN_MobileNetV2, "IMAGENETTE", optimizer="clippy", model_kwargs={"width": 2.0},
+                          hparams=_hp(128, 200, 0.001, 50, 0.5),
+                          error_rates=error_grid(1000, 41)),
         QUANTIZED: ModelSpec(QNN_MobileNetV2, "CIFAR10", default_bits=4, hparams=_hp(128, 100, 0.001, 10, 0.5),
                              error_rates=error_grid(16000, 61)),
     },
