@@ -363,6 +363,4 @@ Suggestions for extending the zoo (not done yet):
 * `code/cuda/`: CUDA kernels
 * `scripts/`: experiments of the MCEL paper, plotting, `tolerance_table.py`, `smoke_test.py`
 
-The code is an extension based on the MNIST example in https://github.com/pytorch/examples/tree/master/mnist.
-
-Please contact me if you have any questions: mikail.yayla@tu-dortmund.de.
+Please contact me if you have any questions: mikail.yayla@rub.de or mikail.yayla@tu-dortmund.de.
